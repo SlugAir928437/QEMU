@@ -7,6 +7,7 @@
 #include "qemu/osdep.h"
 #include "qemu/iov.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 
 #include "hw/virtio/virtio.h"
 #include "hw/core/qdev-properties.h"
@@ -227,12 +228,25 @@ static void virtio_input_handle_event(DeviceState *dev, QemuConsole *src,
 static void virtio_input_handle_sync(DeviceState *dev)
 {
     VirtIOInput *vinput = VIRTIO_INPUT(dev);
-    virtio_input_event event = {
-        .type  = cpu_to_le16(EV_SYN),
-        .code  = cpu_to_le16(SYN_REPORT),
-        .value = 0,
-    };
+    VirtIOInputHID *vhid = VIRTIO_INPUT_HID(dev);
+    virtio_input_event event;
 
+    /*
+     * 触摸设备补 MSC_TIMESTAMP：Windows vioinput 用它填 HID 报文的 Scan Time，
+     * 长按（按住右键）等触摸手势的时间判定依赖这个时间戳。
+     * 没有它 Scan Time 恒为 0，Windows 会认为触点从未推进，长按不触发。
+     */
+    if (vhid->handler && vhid->handler->name &&
+        !strcmp(vhid->handler->name, VIRTIO_ID_NAME_MULTITOUCH)) {
+        event.type  = cpu_to_le16(EV_MSC);
+        event.code  = cpu_to_le16(MSC_TIMESTAMP);
+        event.value = cpu_to_le32((uint32_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000));
+        virtio_input_send(vinput, &event);
+    }
+
+    event.type  = cpu_to_le16(EV_SYN);
+    event.code  = cpu_to_le16(SYN_REPORT);
+    event.value = 0;
     virtio_input_send(vinput, &event);
 }
 
@@ -580,12 +594,18 @@ static void virtio_multitouch_init(Object *obj)
         ABS_MT_POSITION_X,
         ABS_MT_POSITION_Y,
     };
+    unsigned short msc_bits[] = {
+        MSC_TIMESTAMP,
+    };
 
     vhid->handler = &virtio_multitouch_handler;
     virtio_input_init_config(vinput, virtio_multitouch_config);
     virtio_input_extend_config(vinput, keymap_touch,
                                ARRAY_SIZE(keymap_touch),
                                VIRTIO_INPUT_CFG_EV_BITS, EV_KEY);
+    virtio_input_extend_config(vinput, msc_bits,
+                               ARRAY_SIZE(msc_bits),
+                               VIRTIO_INPUT_CFG_EV_BITS, EV_MSC);
     virtio_input_extend_config(vinput, abs_props,
                                ARRAY_SIZE(abs_props),
                                VIRTIO_INPUT_CFG_PROP_BITS, 0);
