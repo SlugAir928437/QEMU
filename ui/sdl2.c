@@ -701,6 +701,12 @@ static void sdl_send_touch_event(struct sdl2_console *scon,
         slot = INPUT_EVENT_SLOTS_MAX - 1;
     }
 
+    /* TODO(debug): 临时日志，定位多指失效后删除 */
+    if (type != INPUT_MULTI_TOUCH_TYPE_UPDATE) {
+        fprintf(stderr, "LIMBO-TOUCH qemu-sdl: type=%d finger=%lld slot=%d x=%d y=%d\n",
+                (int)type, (long long)tev->fingerId, slot, x, y);
+    }
+
     console_handle_touch_event(scon->dcl.con, touch_slots, slot,
                                surf_w, surf_h, x, y, type, NULL);
 }

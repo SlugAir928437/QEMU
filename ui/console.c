@@ -657,6 +657,19 @@ void console_handle_touch_event(QemuConsole *con,
         }
     }
 
+    /* TODO(debug): 临时日志，定位多指失效后删除 */
+    if (type != INPUT_MULTI_TOUCH_TYPE_UPDATE) {
+        int active = 0;
+
+        for (i = 0; i < INPUT_EVENT_SLOTS_MAX; ++i) {
+            if (touch_slots[i].tracking_id != -1) {
+                active++;
+            }
+        }
+        fprintf(stderr, "LIMBO-TOUCH guest: type=%d slot=%" PRId64 " active=%d\n",
+                (int)type, num_slot, active);
+    }
+
     if (needs_sync) {
         /*
          * BTN_TOUCH 必须跟着手指状态走：还有手指按着就保持 1，最后一根手指
