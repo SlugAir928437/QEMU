@@ -288,6 +288,13 @@ void hv_engine_dump_code(HvCpu *cpu, uint64_t va);
 void henge_debug_dump_code(int cpu_index);
 void henge_engine_pc_daif(int cpu_index, uint64_t *pc, uint64_t *daif);
 
+/* Cross-file helpers inside accel/henge (accelerator only; they are not part of
+ * the engine contract, they are just shared between its QEMU-side files). */
+void henge_qemu_kick_cpu(int ci);
+void henge_sync_irq_current(void);
+uint64_t henge_tick_delta24(void *opaque, uint32_t index);
+bool henge_service_external_exit(CPUState *cs, HvCpu *cpu, int r);
+
 /* Read back what the engine currently believes the two input lines are.
  *
  * Exists for one diagnosis: when a vCPU spins at full host speed without the

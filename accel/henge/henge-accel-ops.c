@@ -485,7 +485,6 @@ static void *henge_kicker_thread(void *arg)
                  * willing to schedule it again.
                  */
                 ARM_CPU(k)->power_state = PSCI_ON;
-                ARM_CPU(k)->env.halt_reason = NOT_HALTED;
                 /*
                  * The kick must happen with the BQL held, because the target
                  * waits on halt_cond with the BQL as its mutex: a broadcast
@@ -502,7 +501,6 @@ static void *henge_kicker_thread(void *arg)
             } else {
                 k->halted = 0;
                 ARM_CPU(k)->power_state = PSCI_ON;
-                ARM_CPU(k)->env.halt_reason = NOT_HALTED;
                 qemu_cpu_kick(k);
             }
         }
@@ -815,7 +813,9 @@ static void *henge_cpu_thread_fn(void *arg)
             (void)a2;
             int64_t now_virt = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             int64_t cval = a2->env.cp15.c14_timer[GTIMER_VIRT].cval;
-            int armed = (int)(a2->env.cp15.c14_timer[GTIMER_VIRT].ctl & 1) && a2->env.cp15.c14_timer[GTIMER_VIRT].cval >= 0;
+            /* cval is uint64_t, so it can never be < 0; only the enable bit
+             * decides whether the timer is armed. */
+            int armed = (int)(a2->env.cp15.c14_timer[GTIMER_VIRT].ctl & 1);
             int evt = last_ev_val > ev_before;   /* 事件在 park 期间置位 */
             int reason = evt ? 0 : (armed && now_virt >= cval ? 1 : 2);
             wk[cix].n++;
