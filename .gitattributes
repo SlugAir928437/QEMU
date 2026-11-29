@@ -7,3 +7,9 @@
 Cargo.lock      diff=toml merge=binary
 
 *.patch         -text -whitespace
+
+# Shell code is executed by sh (Linux, WSL, CI), where a CRLF line ending is a
+# hard syntax error ("word unexpected (expecting \"in\")").  Force LF on
+# checkout so a Windows git with core.autocrlf=true cannot break the build.
+*.sh            text eol=lf
+configure       text eol=lf
