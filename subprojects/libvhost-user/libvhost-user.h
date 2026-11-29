@@ -20,7 +20,26 @@
 #include <poll.h>
 #include <linux/vhost.h>
 #include <pthread.h>
+#ifdef __ANDROID__
+/*
+ * bionic's sysroot already ships linux/virtio_ring.h, and the bundled copy
+ * below defines the same structs -- including both is a redefinition error.
+ * Use the system one (same ABI) and supply the single helper it lacks.
+ * This is a verbatim copy of the definition in the bundled header.
+ */
+#include <linux/virtio_ring.h>
+/* QEMU's own copy of this header (include/standard-headers/) may also be on
+ * the include path and already define vring_need_event, so do not reuse that
+ * name here -- libvhost-user.c aliases it.  Verbatim definition from the
+ * bundled header. */
+static inline int hv_vring_need_event(uint16_t event_idx, uint16_t new_idx,
+                                      uint16_t old)
+{
+    return (uint16_t)(new_idx - event_idx - 1) < (uint16_t)(new_idx - old);
+}
+#else
 #include "standard-headers/linux/virtio_ring.h"
+#endif
 
 /* Based on qemu/hw/virtio/vhost-user.c */
 #define VHOST_USER_F_PROTOCOL_FEATURES 30

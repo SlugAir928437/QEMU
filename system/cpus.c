@@ -570,18 +570,42 @@ void rust_bql_mock_lock(void)
  * The BQL is taken from so many places that it is worth profiling the
  * callers directly, instead of funneling them all through a single function.
  */
+/* HENGE_BQL: BQL 持有者直方图（convoy 的直接证人）。 */
+static int64_t henge_bql_start;
+static int henge_bql_holder, henge_bql_n;
+static uint64_t henge_bql_bucket[4];
+static uint64_t henge_bql_by_holder[1024];
+
 void bql_lock_impl(const char *file, int line)
 {
     QemuMutexLockFunc bql_lock_fn = qatomic_read(&bql_mutex_lock_func);
 
     g_assert(!bql_locked());
     bql_lock_fn(&bql, file, line);
+    if (getenv("HENGE_BQL")) {
+        henge_bql_start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        henge_bql_holder = (int)gettid();
+    }
 }
 
 void bql_unlock(void)
 {
     g_assert(bql_locked());
     g_assert(!bql_unlock_blocked);
+    if (getenv("HENGE_BQL") && henge_bql_start) {
+        uint64_t d = (uint64_t)(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - henge_bql_start);
+        henge_bql_bucket[d < 10000 ? 0 : d < 50000 ? 1 : d < 200000 ? 2 : 3]++;
+        henge_bql_by_holder[henge_bql_holder & 1023] += d;
+        henge_bql_start = 0;
+        if ((++henge_bql_n % 256) == 0) {
+            fprintf(stderr, "henge-bql: n=%d <10us=%llu 10-50=%llu 50-200=%llu >200us=%llu\n",
+                    henge_bql_n,
+                    (unsigned long long)henge_bql_bucket[0],
+                    (unsigned long long)henge_bql_bucket[1],
+                    (unsigned long long)henge_bql_bucket[2],
+                    (unsigned long long)henge_bql_bucket[3]);
+        }
+    }
     qemu_mutex_unlock(&bql);
 }
 

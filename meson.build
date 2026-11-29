@@ -321,6 +321,13 @@ elif cpu == 'x86_64'
   }
 endif
 
+# Hv is an in-process ARM64->ARM64 translator, so only the aarch64 target can
+# use it.  Declared unconditionally rather than under `if cpu == 'aarch64'`
+# because `cpu` above is the *build* machine, while what matters here is the
+# target: cross-compiling aarch64 QEMU on an x86_64 host is a supported
+# workflow (that is how this accelerator is developed).
+accelerator_targets += { 'CONFIG_HENGE': ['aarch64-softmmu'] }
+
 ##################
 # Compiler flags #
 ##################
@@ -915,6 +922,12 @@ if get_option('nitro').allowed() and host_os == 'linux'
   accelerators += 'CONFIG_NITRO'
 endif
 
+# Henge/Hv: an in-process ARM64->ARM64 translator.  Host and guest ISA must
+# match (it copies instructions 1:1), so it is aarch64-linux only.
+if get_option('henge').allowed() and host_os == 'linux' and host_arch == 'aarch64'
+  accelerators += 'CONFIG_HENGE'
+endif
+
 if get_option('gzvm').allowed() and host_os == 'linux'
   accelerators += 'CONFIG_GZVM'
 endif
@@ -968,6 +981,9 @@ if 'CONFIG_HVF' not in accelerators and get_option('hvf').enabled()
 endif
 if 'CONFIG_NITRO' not in accelerators and get_option('nitro').enabled()
   error('NITRO not available on this platform')
+endif
+if 'CONFIG_HENGE' not in accelerators and get_option('henge').enabled()
+  error('Henge acceleration requires host_os=linux and host_arch=aarch64')
 endif
 if 'CONFIG_GZVM' not in accelerators and get_option('gzvm').enabled()
   error('gzvm not available on this platform')
@@ -3688,6 +3704,7 @@ if have_system
     'accel/kvm',
     'accel/mshv',
     'accel/nitro',
+    'accel/henge',
     'audio',
     'backends',
     'backends/tpm',

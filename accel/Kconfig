@@ -19,6 +19,10 @@ config MSHV
 config NITRO
     bool
 
+config HENGE
+    bool
+    depends on AARCH64
+
 config GH
     bool
 

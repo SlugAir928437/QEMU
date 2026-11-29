@@ -26,6 +26,9 @@
 #include "system/tcg.h"
 #include "system/qtest.h"
 
+static void henge_sgi_alarm_consume(GICv3CPUState *cs, uint32_t intid);
+static void henge_sgi_alarm_check(GICv3CPUState *cs);
+
 /*
  * Special case return value from hppvi_index(); must be larger than
  * the architecturally maximum possible list register index (which is 15)
@@ -981,6 +984,141 @@ static uint32_t icc_gprio_mask(GICv3CPUState *cs, int group)
     return ~0U << (bpr + 1);
 }
 
+/* HENGE_SGI_ALARM: 两点告警链 —— SGI 发送时记录，目标 5 ms 未消费则 dump。
+   间歇性竞态用单点快照抓不住；这里只对"已发送未消费"的目标报一次。 */
+void henge_gic_dump(int cpu_index)
+{
+    CPUState *csq = qemu_get_cpu(cpu_index);
+    if (!csq) return;
+    CPUARMState *env = &ARM_CPU(csq)->env;
+    GICv3CPUState *cs = env->gicv3state;
+    if (!cs) { fprintf(stderr, "henge-gic-dump: cpu%d no gicv3state\n", cpu_index); return; }
+    fprintf(stderr,
+        "henge-gic-dump: cpu%d bit1(is=%d pend=%d act=%d prio=%u grp=%d) "
+        "bit27(is=%d pend=%d act=%d prio=%u) igrpen1=%llu pmr=%llu "
+        "ctlr=%llx eoimode=%d hppi=%u/%u vt_cval=%llx vt_ctl=%llx\n",
+        cpu_index,
+        !!(cs->gicr_ienabler0 & (1u << 1)),
+        !!(cs->gicr_ipendr0 & (1u << 1)),
+        !!(cs->gicr_iactiver0 & (1u << 1)),
+        cs->gicr_ipriorityr[1], !!(cs->gicr_igroupr0 & (1u << 1)),
+        !!(cs->gicr_ienabler0 & (1u << 27)),
+        !!(cs->gicr_ipendr0 & (1u << 27)),
+        !!(cs->gicr_iactiver0 & (1u << 27)),
+        cs->gicr_ipriorityr[27],
+        (unsigned long long)cs->icc_igrpen[GICV3_G1NS],
+        (unsigned long long)cs->icc_pmr_el1,
+        (unsigned long long)cs->icc_ctlr_el1[0],
+        (int)((cs->icc_ctlr_el1[0] & 2) != 0),
+        cs->hppi.irq, cs->hppi.prio,
+        (unsigned long long)env->cp15.c14_timer[GTIMER_VIRT].cval,
+        (unsigned long long)env->cp15.c14_timer[GTIMER_VIRT].ctl);
+}
+
+uint64_t henge_gic_propbaser(int cpu_index)
+{
+    CPUState *csq = qemu_get_cpu(cpu_index);
+    if (!csq) return 0;
+    CPUARMState *env = &ARM_CPU(csq)->env;
+    GICv3CPUState *cs = env->gicv3state;
+    return cs ? cs->gicr_propbaser : 0;
+}
+
+uint64_t henge_gic_pendbaser(int cpu_index)
+{
+    CPUState *csq = qemu_get_cpu(cpu_index);
+    if (!csq) return 0;
+    CPUARMState *env = &ARM_CPU(csq)->env;
+    GICv3CPUState *cs = env->gicv3state;
+    return cs ? cs->gicr_pendbaser : 0;
+}
+
+int henge_gic_hppi_is_lpi(int cpu_index)
+{
+    CPUState *csq = qemu_get_cpu(cpu_index);
+    if (!csq) return 0;
+    CPUARMState *env = &ARM_CPU(csq)->env;
+    GICv3CPUState *cs = env->gicv3state;
+    return cs && cs->hppi.irq >= 8192;
+}
+
+static bool icc_hppi_can_preempt(GICv3CPUState *cs);
+static int icc_highest_active_prio(GICv3CPUState *cs);
+
+static struct { int64_t deadline_us, enter_us; uint32_t irq; int armed, dumped; } henge_sgi_arm[8];
+/* 掩蔽段普查：Σ 时长 = 残差第一嫌疑人。 */
+static struct { uint64_t n, sum_us, max_us, hist[4]; } henge_sgi_census[8];
+
+static void henge_sgi_alarm_arm(GICv3CPUState *ocs, uint32_t irq)
+{
+    unsigned ci = ocs->cpu ? ocs->cpu->cpu_index : 0;
+    if (ci < 8) {
+        henge_sgi_arm[ci].enter_us = g_get_monotonic_time();
+        henge_sgi_arm[ci].deadline_us = henge_sgi_arm[ci].enter_us + 5000;
+        henge_sgi_arm[ci].irq = irq;
+        henge_sgi_arm[ci].armed = 1;
+        henge_sgi_arm[ci].dumped = 0;
+    }
+}
+
+static void henge_sgi_alarm_consume(GICv3CPUState *ocs, uint32_t intid)
+{
+    unsigned ci = ocs->cpu ? ocs->cpu->cpu_index : 0;
+    if (ci < 8 && henge_sgi_arm[ci].armed) {
+        uint64_t d = (uint64_t)(g_get_monotonic_time() - henge_sgi_arm[ci].enter_us);
+        henge_sgi_arm[ci].armed = 0;
+        henge_sgi_census[ci].n++;
+        henge_sgi_census[ci].sum_us += d;
+        if (d > henge_sgi_census[ci].max_us) henge_sgi_census[ci].max_us = d;
+        henge_sgi_census[ci].hist[d < 100 ? 0 : d < 1000 ? 1 : d < 5000 ? 2 : 3]++;
+        if (getenv("HENGE_SGI_ALARM") && (henge_sgi_census[ci].n % 64) == 0) {
+            fprintf(stderr, "henge-sgicensus: cpu%u n=%llu sum=%llums max=%lluus "
+                    "hist<0.1/1/5/>5ms=%llu/%llu/%llu/%llu\n", ci,
+                    (unsigned long long)henge_sgi_census[ci].n,
+                    (unsigned long long)(henge_sgi_census[ci].sum_us / 1000),
+                    (unsigned long long)henge_sgi_census[ci].max_us,
+                    (unsigned long long)henge_sgi_census[ci].hist[0],
+                    (unsigned long long)henge_sgi_census[ci].hist[1],
+                    (unsigned long long)henge_sgi_census[ci].hist[2],
+                    (unsigned long long)henge_sgi_census[ci].hist[3]);
+        }
+    }
+}
+
+static void henge_sgi_alarm_check(GICv3CPUState *ocs)
+{
+    unsigned ci = ocs->cpu ? ocs->cpu->cpu_index : 0;
+    if (ci >= 8 || !henge_sgi_arm[ci].armed || henge_sgi_arm[ci].dumped) return;
+    if (!getenv("HENGE_SGI_ALARM")) return;
+    int64_t now = g_get_monotonic_time();
+    if (now < henge_sgi_arm[ci].deadline_us) return;
+    henge_sgi_arm[ci].dumped = 1;
+    fprintf(stderr, "henge-sgialarm: t=%lldus cpu%u irq=%u hppi=%u prio=%u can_preempt=%d "
+            "hard=%d halted=%d kicked=%d runprio=%u pmr=%u igrpen_ns=%d ctlr=%x\n",
+            (long long)now, ci, henge_sgi_arm[ci].irq,
+            ocs->hppi.irq, ocs->hppi.prio,
+            (int)icc_hppi_can_preempt(ocs),
+            ocs->cpu ? !!(ocs->cpu->interrupt_request & CPU_INTERRUPT_HARD) : -1,
+            ocs->cpu ? ocs->cpu->halted : -1,
+            ocs->cpu ? qatomic_read(&ocs->cpu->thread_kicked) : -1,
+            (unsigned)icc_highest_active_prio(ocs),
+            (unsigned)ocs->icc_pmr_el1,
+            (int)(ocs->icc_igrpen[GICV3_G1NS] & 1), ocs->gic->gicd_ctlr);
+#ifdef CONFIG_HENGE
+    {
+        extern uint64_t henge_engine_pc[8];
+        extern uint64_t henge_engine_daif[8];
+        { extern void henge_debug_dump_code(int); henge_debug_dump_code((int)ci); }
+        if (ci < 8)
+            fprintf(stderr, "  sgialarm-detail: cpu%u engine_pc=%llx daif=%llx "
+                    "kernel=%d\n", ci,
+                    (unsigned long long)henge_engine_pc[ci],
+                    (unsigned long long)henge_engine_daif[ci],
+                    !!(henge_engine_pc[ci] >> 63));
+    }
+#endif
+}
+
 static bool icc_no_enabled_hppi(GICv3CPUState *cs)
 {
     /* Return true if there is no pending interrupt, or the
@@ -1045,6 +1183,7 @@ static bool icc_hppi_can_preempt(GICv3CPUState *cs)
 
 void gicv3_cpuif_update(GICv3CPUState *cs)
 {
+    henge_sgi_alarm_check(cs);
     /* Tell the CPU about its highest priority pending interrupt */
     int irqlevel = 0;
     int fiqlevel = 0;
@@ -1096,9 +1235,59 @@ void gicv3_cpuif_update(GICv3CPUState *cs)
 
     trace_gicv3_cpuif_set_irqs(gicv3_redist_affid(cs), fiqlevel, irqlevel);
 
+    /*
+     * HENGE_DEBUG (2026-11-19): log every CPU-line edge with the INTID that
+     * caused it.  Used to find out which interrupt keeps the line asserted
+     * after the guest EOI's -- the reason the honest (read-through) level
+     * livelocks WFI.  Off unless HENGE_GIC_TRACE is set.
+     */
+    if (getenv("HENGE_GIC_TRACE")) {
+        static int last_irq[8], last_fiq[8];
+        unsigned ci = cs->cpu->cpu_index & 7;
+        if (irqlevel != last_irq[ci] || fiqlevel != last_fiq[ci]) {
+            fprintf(stderr, "henge-gic: cpu%u irq %d->%d fiq %d->%d "
+                    "intid=%u grp=%d prio=%u\n",
+                    ci, last_irq[ci], irqlevel, last_fiq[ci], fiqlevel,
+                    cs->hppi.irq, cs->hppi.grp, cs->hppi.prio);
+            last_irq[ci] = irqlevel;
+            last_fiq[ci] = fiqlevel;
+        }
+    }
     qemu_set_irq(cs->parent_fiq, fiqlevel);
     qemu_set_irq(cs->parent_irq, irqlevel);
     qemu_set_irq(cs->parent_nmi, nmilevel);
+    /* 诊断：parked CPU 有 pending 但线被压住（hppi 非空、irq/fiq 都为 0）——
+       区分"GICv3 cpuif 门"与"park 谓词/唤醒"两半。HENGE_PARKED_TRACE=1 时打。 */
+    if (getenv("HENGE_PARKED_TRACE") && cs->cpu && cs->cpu->halted &&
+        cs->hppi.irq != INTID_SPURIOUS && irqlevel == 0 && fiqlevel == 0) {
+        static unsigned n[8];
+        unsigned ci = cs->cpu->cpu_index & 7;
+        if (n[ci]++ < 200)
+            fprintf(stderr, "henge-parked: t=%lldus cpu%u hppi=%u prio=%u grp=%d pmr=%u "
+                    "igrpen0=%d igrpen1=%d halted=%d\n",
+                    (long long)g_get_monotonic_time(), ci, cs->hppi.irq, cs->hppi.prio,
+                    cs->hppi.grp, (unsigned)cs->icc_pmr_el1,
+                    (int)(cs->icc_igrpen[0] & 1), (int)(cs->icc_igrpen[1] & 1),
+                    cs->cpu->halted);
+    }
+    /* O2 (v3): 每次 update 都通知消费者看一次，封"状态变、线没变"的缝。 */
+    {
+        extern void (*arm_irq_line_hook)(CPUState *, int, int);
+        /* 自己核的 ICC 访问已经走 seam exit 回宿主一次，不需要再为它置 sticky
+           （否则每次 ICC 访问多一次宿主往返，v3 中断密集负载会慢一倍以上）。
+           跨核（目标 != 当前）才需要这次通知。 */
+        /* O2 迁移语义：只在电平变迁（升/降）时通知；同线重复不算事件，
+           否则每次 update 都置 sticky，门控出口会退化成风暴。 */
+        static int last_irq[8], last_fiq[8];
+        unsigned oi = cs->cpu ? (cs->cpu->cpu_index & 7) : 0;
+        if (arm_irq_line_hook && cs->cpu != current_cpu &&
+            (irqlevel != last_irq[oi] || fiqlevel != last_fiq[oi])) {
+            arm_irq_line_hook(cs->cpu, 1 /* FIQ */, fiqlevel);
+            arm_irq_line_hook(cs->cpu, 0 /* IRQ */, irqlevel);
+            last_irq[oi] = irqlevel;
+            last_fiq[oi] = fiqlevel;
+        }
+    }
 }
 
 static uint64_t icc_pmr_read(CPUARMState *env, const ARMCPRegInfo *ri)
@@ -1173,6 +1362,7 @@ static void icc_activate_irq(GICv3CPUState *cs, int irq)
         cs->icc_apr[cs->hppi.grp][regno] |= (1U << regbit);
     }
 
+    int64_t ha0 = getenv("HENGE_IAR_SPLIT") ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
     if (irq < GIC_INTERNAL) {
         cs->gicr_iactiver0 = deposit32(cs->gicr_iactiver0, irq, 1, 1);
         cs->gicr_ipendr0 = deposit32(cs->gicr_ipendr0, irq, 1, 0);
@@ -1183,6 +1373,15 @@ static void icc_activate_irq(GICv3CPUState *cs, int irq)
         gicv3_update(cs->gic, irq, 1);
     } else {
         gicv3_redist_lpi_pending(cs, irq, 0);
+    }
+    if (ha0) {
+        static uint64_t an, asum, amax;
+        uint64_t d = (uint64_t)(qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - ha0);
+        an++; asum += d; if (d > amax) amax = d;
+        if ((an % 256) == 0)
+            fprintf(stderr, "henge-actsplit: n=%llu update_avg=%lluns update_max=%lluns irq=%d\n",
+                    (unsigned long long)an, (unsigned long long)(asum / an),
+                    (unsigned long long)amax, irq);
     }
 }
 
@@ -1282,6 +1481,9 @@ static uint64_t icc_iar0_read(CPUARMState *env, const ARMCPRegInfo *ri)
     return intid;
 }
 
+static void henge_sgi_alarm_consume(GICv3CPUState *cs, uint32_t intid);
+static void henge_sgi_alarm_check(GICv3CPUState *cs);
+
 static uint64_t icc_iar1_read(CPUARMState *env, const ARMCPRegInfo *ri)
 {
     GICv3CPUState *cs = icc_cs_from_env(env);
@@ -1292,18 +1494,43 @@ static uint64_t icc_iar1_read(CPUARMState *env, const ARMCPRegInfo *ri)
         return icv_iar_read(env, ri);
     }
 
+    int64_t hs0 = getenv("HENGE_IAR_SPLIT") ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
     if (!icc_hppi_can_preempt(cs)) {
         intid = INTID_SPURIOUS;
     } else {
         intid = icc_hppir1_value(cs, env);
     }
+    int64_t hs1 = hs0 ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
 
+    if (getenv("HENGE_LPI_TRACE") && intid >= 8192)
+        fprintf(stderr, "lpi-trace: qemu iar intid=%llu t=%lld\n",
+                (unsigned long long)intid, (long long)qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
     if (!gicv3_intid_is_special(intid)) {
+        henge_sgi_alarm_consume(cs, (uint32_t)intid);
         if (cs->hppi.nmi && env->cp15.sctlr_el[el] & SCTLR_NMI) {
             intid = INTID_NMI;
         } else {
             icc_activate_irq(cs, intid);
         }
+    }
+    if (hs0) {
+        int64_t hs2 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        static uint64_t n, sum_claim, sum_act, max_claim, hist[8];
+        uint64_t c = (uint64_t)(hs1 - hs0), a = (uint64_t)(hs2 - hs1), tot = c + a;
+        n++; sum_claim += c; sum_act += a; if (c > max_claim) max_claim = c;
+        hist[tot < 2000 ? 0 : tot < 5000 ? 1 : tot < 10000 ? 2 : tot < 20000 ? 3 :
+             tot < 40000 ? 4 : tot < 80000 ? 5 : tot < 160000 ? 6 : 7]++;
+        if ((n % 256) == 0)
+            fprintf(stderr, "henge-iarsplit: n=%llu claim_avg=%lluns act_avg=%lluns "
+                    "claim_max=%lluns hist(<2/5/10/20/40/80/160/>=160us)=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu\n",
+                    (unsigned long long)n,
+                    (unsigned long long)(sum_claim / n),
+                    (unsigned long long)(sum_act / n),
+                    (unsigned long long)max_claim,
+                    (unsigned long long)hist[0], (unsigned long long)hist[1],
+                    (unsigned long long)hist[2], (unsigned long long)hist[3],
+                    (unsigned long long)hist[4], (unsigned long long)hist[5],
+                    (unsigned long long)hist[6], (unsigned long long)hist[7]);
     }
 
     trace_gicv3_icc_iar1_read(gicv3_redist_affid(cs), intid);
@@ -2056,8 +2283,39 @@ static void icc_generate_sgi(CPUARMState *env, GICv3CPUState *cs,
             }
         }
 
+        /* HENGE_SGI_TRACE: 发送瞬间目标核的状态（区分"线没拉高"与"崩溃后才清 GIC"）。 */
+        if (getenv("HENGE_SGI_TRACE")) {
+            static unsigned sn;
+            if (sn++ < 300)
+                fprintf(stderr, "henge-sgi: t=%lldus from_cpu%d irq=%u grp=%d irm=%d "
+                        "to_cpu%d halted=%d igrpen_ns=%d igrpen_g0=%d ctlr=%x pmr=%u "
+                        "can_preempt=%d hppi=%u/%u\n",
+                        (long long)g_get_monotonic_time(),
+                        cs->cpu ? cs->cpu->cpu_index : -1, irq, grp, (int)irm,
+                        ocs->cpu ? ocs->cpu->cpu_index : -1,
+                        ocs->cpu ? ocs->cpu->halted : -1,
+                        (int)(ocs->icc_igrpen[GICV3_G1NS] & 1),
+                        (int)(ocs->icc_igrpen[GICV3_G0] & 1),
+                        ocs->gic->gicd_ctlr, (unsigned)ocs->icc_pmr_el1,
+                        (int)icc_hppi_can_preempt(ocs),
+                        ocs->hppi.irq, ocs->hppi.prio);
+        }
         /* The redistributor will check against its own GICR_NSACR as needed */
         gicv3_redist_send_sgi(ocs, grp, irq, ns);
+        henge_sgi_alarm_arm(ocs, irq);
+        if (getenv("HENGE_SGI_TRACE")) {
+            static unsigned sn2;
+            if (sn2++ < 300)
+                fprintf(stderr, "henge-sgipost: t=%lldus to_cpu%d hppi=%u prio=%u "
+                        "can_preempt=%d hard=%d halted=%d inflight=%d\n",
+                        (long long)g_get_monotonic_time(),
+                        ocs->cpu ? ocs->cpu->cpu_index : -1,
+                        ocs->hppi.irq, ocs->hppi.prio,
+                        (int)icc_hppi_can_preempt(ocs),
+                        ocs->cpu ? !!(ocs->cpu->interrupt_request & CPU_INTERRUPT_HARD) : -1,
+                        ocs->cpu ? ocs->cpu->halted : -1,
+                        ocs->cpu ? qatomic_read(&ocs->cpu->thread_kicked) : -1);
+        }
     }
 }
 

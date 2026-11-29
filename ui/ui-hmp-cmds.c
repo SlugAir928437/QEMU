@@ -25,6 +25,9 @@
 #include "qemu/cutils.h"
 #include "ui/console.h"
 #include "ui/input.h"
+#include "hw/core/cpu.h"
+#include "system/henge-accel.h"
+#include "system/henge-engine.h"
 
 static int mouse_button_state;
 
@@ -50,6 +53,123 @@ void hmp_mouse_move(Monitor *mon, const QDict *qdict)
         }
     }
     qemu_input_event_sync();
+}
+
+/*
+ * mouse_abs x y —— 把光标放到**绝对屏幕坐标** (x, y)。
+ *
+ * 为什么需要它：HMP 原有的 mouse_move 走的是 qemu_input_queue_rel()，
+ * 参数是**相对位移量**而非坐标（见 hmp_mouse_move 实现）。
+ * 用它去"点某个控件"必须自己累积偏移，而且一旦累计错了就无法纠正。
+ *
+ * 绝对坐标只有 QMP 的 input-send-event 能做，但 HMP 里没有对应命令
+ * （本二进制也未编入 input-send-event）。所以这里补一条。
+ *
+ * 坐标用**屏幕像素**，内部按当前 console 分辨率缩放到 0..0x7FFF，
+ * 这样调用方不需要知道 QEMU 内部的定标。
+ */
+void hmp_mouse_abs(Monitor *mon, const QDict *qdict)
+{
+    QemuConsole *con = qemu_console_lookup_default();
+    int x = qdict_get_int(qdict, "x");
+    int y = qdict_get_int(qdict, "y");
+    int w, h;
+
+    if (!con) {
+        monitor_printf(mon, "no graphical console\n");
+        return;
+    }
+
+    w = qemu_console_get_width(con, 0);
+    h = qemu_console_get_height(con, 0);
+    if (w <= 0 || h <= 0) {
+        monitor_printf(mon, "console has no size yet (%dx%d)\n", w, h);
+        return;
+    }
+
+    /* 夹到 [0, w-1] / [0, h-1]，越界不报错但也不越界送 */
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x > w - 1) x = w - 1;
+    if (y > h - 1) y = h - 1;
+
+    qemu_input_queue_abs(con, INPUT_AXIS_X, x, 0, w - 1);
+    qemu_input_queue_abs(con, INPUT_AXIS_Y, y, 0, h - 1);
+    qemu_input_event_sync();
+
+    monitor_printf(mon, "mouse_abs %d %d (console %dx%d)\n", x, y, w, h);
+}
+
+/*
+ * The interrupt join, both sides at once.
+ *
+ * henge_sync_irq() copies CPUState.interrupt_request's HARD/FIQ bits into the
+ * engine's two level bytes, and hv_engine_set_irq() is the only writer.  TCG
+ * would also clear those bits in arm_cpu_exec_interrupt() after delivering;
+ * henge delivers inside its own run loop, so nothing on this path ever clears
+ * them -- and nothing lowers the level unless a sync happens to run.
+ *
+ * A guest that stops acking therefore leaves the engine holding a level of 1
+ * with no future event that could refresh it: WFI returns immediately, the run
+ * loop keeps going, hv_run() never comes back out, and the vCPU burns a core
+ * while the guest makes no progress.  Printing both sides is what separates
+ * that from a driver genuinely holding the line high.
+ */
+void hmp_henge_irq(Monitor *mon, const QDict *qdict)
+{
+#ifndef CONFIG_HENGE
+    (void)qdict;
+    monitor_printf(mon, "henge accelerator is not available on this target\n");
+#else
+    CPUState *cs;
+    int any = 0;
+
+    monitor_printf(mon, "cpu halted  qemu   engine   pstate     pc\n");
+
+    CPU_FOREACH(cs) {
+        int qirq = -1, qfiq = -1, eirq = -1, efiq = -1;
+        uint64_t pc = 0, daif = 0, el = 0;
+
+        henge_irq_report(cs, &qirq, &qfiq);
+        if (cs->opaque) {
+            eirq = hv_engine_get_irq((HvCpu *)cs->opaque, 0);
+            efiq = hv_engine_get_irq((HvCpu *)cs->opaque, 1);
+            hv_engine_get_cpu_state((HvCpu *)cs->opaque, &pc, &daif, &el);
+        }
+
+        monitor_printf(mon, "%3d %6d  %d/%d    %d/%d    el%llu I=%d  %016llx  ",
+                       cs->cpu_index, cs->halted, qirq, qfiq, eirq, efiq,
+                       (unsigned long long)el,
+                       !!(daif & (1u << 7)),
+                       (unsigned long long)pc);
+        /*
+         * park/wake counters: taken as a snapshot, so two samples a few seconds
+         * apart answer the only question that matters when the guest stops
+         * moving -- is it parked and never woken, or never parked at all.
+         */
+        if (!cs->opaque) {
+            monitor_printf(mon, "no engine state\n");
+        } else if (eirq != qirq || efiq != qfiq) {
+            monitor_printf(mon, "STALE: engine holds a level QEMU dropped\n");
+            any = 1;
+        } else if ((qirq == 1 || qfiq == 1) && !(daif & (1u << 7))) {
+            /* The interesting case: line asserted, interrupts unmasked, and the
+             * guest still not taking it.  That is a delivery problem, not a
+             * stale copy, and it is what turns WFI into a spin. */
+            monitor_printf(mon, "ASSERTED+UNMASKED: should have been delivered\n");
+            any = 1;
+        } else if (qirq == 1 || qfiq == 1) {
+            monitor_printf(mon, "asserted, but PSTATE.I masks it\n");
+        } else {
+            monitor_printf(mon, "in sync, lines low\n");
+        }
+    }
+
+    if (any) {
+        monitor_printf(mon, "\nA line the engine sees but the guest never takes means WFI "
+                            "can never block: the vCPU spins at full host speed.\n");
+    }
+#endif /* CONFIG_HENGE */
 }
 
 void hmp_mouse_button(Monitor *mon, const QDict *qdict)

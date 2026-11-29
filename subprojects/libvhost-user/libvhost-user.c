@@ -37,6 +37,11 @@
  * <linux/vhost.h> below.
  */
 #include "standard-headers/linux/virtio_config.h"
+#ifdef __ANDROID__
+/* bionic's virtio_ring.h lacks vring_need_event; libvhost-user.h supplies
+ * hv_vring_need_event because the plain name can collide with QEMU's copy. */
+#define vring_need_event hv_vring_need_event
+#endif
 
 #if defined(__linux__)
 #include <sys/syscall.h>

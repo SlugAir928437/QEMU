@@ -37,6 +37,9 @@
 #include "qemu/plugin.h"
 
 static void switch_mode(CPUARMState *env, int mode);
+#ifndef CONFIG_USER_ONLY
+static int64_t henge_dl_ns[8];   /* 最近一次 arm 的 deadline（ns） */
+#endif
 
 int compare_u64(const void *a, const void *b)
 {
@@ -1343,6 +1346,9 @@ uint64_t gt_get_countervalue(CPUARMState *env)
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / gt_cntfrq_period_ns(cpu);
 }
 
+static const char *gt_src_label;
+static void gt_set_src(const char *s) { gt_src_label = s; }
+
 static void gt_update_irq(ARMCPU *cpu, int timeridx)
 {
     CPUARMState *env = &cpu->env;
@@ -1361,6 +1367,11 @@ static void gt_update_irq(ARMCPU *cpu, int timeridx)
         irqstate = 0;
     }
 
+    if (getenv("HENGE_VTIMER_TRACE") && timeridx == GTIMER_VIRT)
+        fprintf(stderr, "henge-vtimer: t=%lldus cpu=%d idx=%d istatus=%d src=%s\n",
+                (long long)g_get_monotonic_time(),
+                current_cpu ? (int)current_cpu->cpu_index : -1, timeridx, irqstate,
+                gt_src_label ? gt_src_label : "?");
     qemu_set_irq(cpu->gt_timer_outputs[timeridx], irqstate);
     trace_arm_gt_update_irq(timeridx, irqstate);
 }
@@ -1522,6 +1533,12 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
         timer_del(cpu->gt_timer[timeridx]);
         trace_arm_gt_recalc_disabled(timeridx);
     }
+    {
+        int ci = CPU(cpu)->cpu_index;
+        if (ci >= 0 && ci < 8) {
+            henge_dl_ns[ci] = timer_expire_time_ns(cpu->gt_timer[timeridx]);
+        }
+    }
     gt_update_irq(cpu, timeridx);
 }
 
@@ -1532,6 +1549,7 @@ static void gt_timer_reset(CPUARMState *env, const ARMCPRegInfo *ri,
 
     timer_del(cpu->gt_timer[timeridx]);
 }
+
 
 static uint64_t gt_cnt_read(CPUARMState *env, const ARMCPRegInfo *ri)
 {
@@ -1550,6 +1568,7 @@ static void gt_cval_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           uint64_t value)
 {
     trace_arm_gt_cval_write(timeridx, value);
+    gt_set_src("cval");
     env->cp15.c14_timer[timeridx].cval = value;
     gt_recalc_timer(env_archcpu(env), timeridx);
 }
@@ -1582,7 +1601,12 @@ static void gt_tval_write(CPUARMState *env, const ARMCPRegInfo *ri,
                           uint64_t value)
 {
     uint64_t offset = gt_direct_access_timer_offset(env, timeridx);
+    if (getenv("HV_CVAL_COUNT"))
+        fprintf(stderr, "henge-gttval: cpu%d idx=%d val=%llx pc=%llx\n",
+                current_cpu ? (int)current_cpu->cpu_index : -1, timeridx,
+                (unsigned long long)value, (unsigned long long)env->pc);
 
+    gt_set_src("tval");
     do_tval_write(env, timeridx, value, offset);
 }
 
@@ -1594,6 +1618,7 @@ static void gt_ctl_write(CPUARMState *env, const ARMCPRegInfo *ri,
     uint32_t oldval = env->cp15.c14_timer[timeridx].ctl;
 
     trace_arm_gt_ctl_write(timeridx, value);
+    gt_set_src("ctl");
     env->cp15.c14_timer[timeridx].ctl = deposit64(oldval, 0, 2, value);
     if ((oldval ^ value) & 1) {
         /* Enable toggled */
@@ -1984,6 +2009,25 @@ void arm_gt_vtimer_cb(void *opaque)
 {
     ARMCPU *cpu = opaque;
 
+    if (getenv("HENGE_FIRE_STATS")) {
+        /* fire_late = actual − wall deadline（同域相减：expire_time 已是 ns）。 */
+        static uint64_t n, sum, max, hist[4];
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int ci = CPU(cpu)->cpu_index;
+        int64_t dl = (ci >= 0 && ci < 8) ? henge_dl_ns[ci] : 0;
+        int64_t late = now - dl;
+        if (late < 0) late = 0;
+        n++; sum += (uint64_t)late; if ((uint64_t)late > max) max = (uint64_t)late;
+        hist[late < 100000 ? 0 : late < 1000000 ? 1 : late < 5000000 ? 2 : 3]++;
+        if ((n % 256) == 0)
+            fprintf(stderr, "henge-fire: n=%llu avg=%lluus max=%lluus "
+                    "hist(<0.1/1/5/>=5ms)=%llu/%llu/%llu/%llu\n",
+                    (unsigned long long)n, (unsigned long long)(sum / n / 1000),
+                    (unsigned long long)(max / 1000),
+                    (unsigned long long)hist[0], (unsigned long long)hist[1],
+                    (unsigned long long)hist[2], (unsigned long long)hist[3]);
+    }
+    gt_set_src("expiry");
     gt_recalc_timer(cpu, GTIMER_VIRT);
 }
 

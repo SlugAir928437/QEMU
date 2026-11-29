@@ -29,6 +29,12 @@
 #include "qemu/osdep.h"
 #include <termios.h>
 
+#ifdef __BIONIC__
+/* MFD_CLOEXEC lives here on bionic; memfd_create() itself is declared in
+ * <sys/mman.h>, which osdep.h already pulls in. */
+#include <linux/memfd.h>
+#endif
+
 #include <glib/gprintf.h>
 
 #include "system/system.h"
@@ -1010,6 +1016,30 @@ int qemu_shm_alloc(size_t size, Error **errp)
     g_string_printf(shm_name, "/qemu-" FMT_pid "-shm-%d", getpid(),
                     cur_sequence);
 
+#ifdef __BIONIC__
+    /*
+     * Android's bionic has no POSIX shared memory: <sys/mman.h> declares no
+     * shm_open, and there is no implementation behind it (Android uses
+     * ashmem and, since API 26, memfd).
+     *
+     * memfd is the equivalent, and it is literally what this function wants:
+     * an anonymous object that can be ftruncate()d, mmap()ed and inherited
+     * through an fd.  The POSIX path below calls shm_unlink() right after
+     * creating the object, which says the caller only cares about the fd and
+     * not the name -- and a memfd never has a name to begin with.
+     *
+     * This is also not the preferred path on Android: system/physmem.c tests
+     * qemu_memfd_check() and calls qemu_memfd_create() when it passes; only a
+     * failure lands here.  Implementing it with memfd rather than returning
+     * "unsupported" keeps that fallback actually able to catch.
+     */
+    fd = memfd_create(shm_name->str, MFD_CLOEXEC);
+    if (fd < 0) {
+        error_setg_errno(errp, errno,
+                         "failed to create anonymous shared memory");
+        return -1;
+    }
+#else
     fd = shm_open(shm_name->str, oflag, mode);
     if (fd < 0) {
         error_setg_errno(errp, errno,
@@ -1023,6 +1053,7 @@ int qemu_shm_alloc(size_t size, Error **errp)
      * there are file descriptors pointing to it.
      */
     shm_unlink(shm_name->str);
+#endif
 
     if (ftruncate(fd, size) == -1) {
         error_setg_errno(errp, errno,

@@ -53,6 +53,7 @@
 #include "system/hvf.h"
 #include "system/whpx.h"
 #include "system/qtest.h"
+#include "system/henge-accel.h"
 #include "system/system.h"
 #include "hw/core/loader.h"
 #include "qapi/error.h"
@@ -2234,7 +2235,8 @@ static void finalize_gic_version(VirtMachineState *vms)
         gics_supported |= VIRT_GIC_VERSION_3_MASK;
     } else if (gunyah_enabled()) {
         gics_supported |= VIRT_GIC_VERSION_3_MASK;
-    } else if (tcg_enabled() || hvf_enabled() || qtest_enabled())  {
+    } else if (tcg_enabled() || hvf_enabled() || qtest_enabled() ||
+               henge_enabled())  {
         gics_supported |= VIRT_GIC_VERSION_2_MASK;
         if (module_object_class_by_name("arm-gicv3")) {
             gics_supported |= VIRT_GIC_VERSION_3_MASK;

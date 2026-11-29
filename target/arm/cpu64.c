@@ -27,6 +27,7 @@
 #include "system/kvm.h"
 #include "system/hvf.h"
 #include "system/whpx.h"
+#include "system/henge-accel.h"
 #include "system/hw_accel.h"
 #include "system/qtest.h"
 #include "system/tcg.h"
@@ -849,7 +850,18 @@ static void aarch64_max_initfn(Object *obj)
         return;
     }
 
-    if (tcg_enabled() || qtest_enabled()) {
+    /*
+     * Henge belongs on this branch, not on the hwaccel one: it is a software
+     * translator, so there is no host CPU to model (aarch64_host_initfn would
+     * be wrong) and aarch64_a57_initfn is exactly the right baseline.
+     *
+     * Leaving it out is not a cosmetic omission -- the whole function body is
+     * gated here, so `-cpu max` under henge produces a CPU with *every* feature
+     * bit clear, including AARCH64.  arm_cpu_realizefn() then takes the
+     * "1K pages" path and refuses to start with "This CPU requires a smaller
+     * page size than the system is using".
+     */
+    if (tcg_enabled() || qtest_enabled() || henge_enabled()) {
         aarch64_a57_initfn(obj);
     }
 

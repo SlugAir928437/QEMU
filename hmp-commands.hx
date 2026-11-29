@@ -735,6 +735,42 @@ SRST
 ERST
 
     {
+        .name       = "mouse_abs",
+        .args_type  = "x:i,y:i",
+        .params     = "x y",
+        .help       = "move the active mouse to absolute screen pixel coordinates",
+        .cmd        = hmp_mouse_abs,
+    },
+
+SRST
+``mouse_abs`` *x* *y*
+  Move the active mouse to absolute pixel coordinates *x* *y* on the
+  current graphical console. Unlike ``mouse_move`` (which takes relative
+  deltas), this positions the pointer directly, which is what you want
+  when driving a GUI from a script.
+ERST
+
+    {
+        .name       = "henge_irq",
+        .args_type  = "",
+        .params     = "",
+        .help       = "show henge per-vCPU interrupt line vs QEMU's request bits",
+        .cmd        = hmp_henge_irq,
+    },
+
+SRST
+``henge_irq``
+  For every vCPU, print the two sides of the interrupt join: the level the
+  engine is holding (what ``wait_for_interrupt`` reads) and QEMU's
+  ``CPU_INTERRUPT_HARD``/``FIQ`` bits (what ``henge_sync_irq`` copies).
+
+  When a guest spins at full host speed without making progress these two
+  disagree. ``hv_engine_set_irq()`` is the only writer and nothing lowers the
+  line on its own, so a level that stays high while the request bits are clear
+  is a stale copy -- the engine then returns from WFI immediately, forever.
+ERST
+
+    {
         .name       = "mouse_button",
         .args_type  = "button_state:i",
         .params     = "state",

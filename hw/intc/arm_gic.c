@@ -29,6 +29,8 @@
 #include "trace.h"
 #include "system/kvm.h"
 #include "system/qtest.h"
+#include "hw/intc/arm_gic.h"
+#include "qom/object.h"
 
 /* #define DEBUG_GIC */
 
@@ -221,7 +223,56 @@ static inline void gic_update_internal(GICState *s, bool virt)
 
         qemu_set_irq(irq_lines[cpu], irq_level);
         qemu_set_irq(fiq_lines[cpu], fiq_level);
+        /* O2: 状态变了但线没变（同电平重算）也要让消费者看一次。 */
+        {
+            extern void (*arm_irq_line_hook)(CPUState *, int, int);
+            extern struct CPUState *qemu_get_cpu(int);
+            CPUState *hcs = qemu_get_cpu(cpu + s->first_cpu_index);
+            static int last_lvl[8];
+            unsigned oi = cpu & 7;
+            if (arm_irq_line_hook && hcs && hcs != current_cpu &&
+                irq_level != last_lvl[oi]) {
+                arm_irq_line_hook(hcs, 0 /* ARM_CPU_IRQ */, irq_level);
+                last_lvl[oi] = irq_level;
+            }
+        }
+        if (!virt) {
+            static int t2 = -1;
+            if (t2 < 0) t2 = getenv("HENGE_GICV2_TRACE") != NULL;
+            if (t2 && (best_irq != 1023 || irq_level))
+                fprintf(stderr, "henge-gicv2: t=%lldus update cpu=%d best=%d prio=%d pmask=%d runprio=%d "
+                        "level=%d curpend=%d\n", (long long)g_get_monotonic_time(), cpu, best_irq, best_prio,
+                        s->priority_mask[cpu_iface], s->running_priority[cpu_iface],
+                        irq_level, s->current_pending[cpu_iface]);
+        }
     }
+}
+
+/* 退出层探针：停顿发生时（无 IAR、无更新）也能读到 GIC 的内部判定状态。
+   BQL 由调用者（vCPU 线程的 WFI 出口）持有；这是诊断读数，不是状态路径。 */
+void henge_gicv2_dump_state(int cpu);
+void henge_gicv2_dump_state(int cpu)
+{
+    Object *o = object_resolve_path_type("/machine/intc", TYPE_ARM_GIC, NULL);
+    GICState *s = o ? ARM_GIC(o) : NULL;
+    if (!s) {
+        fprintf(stderr, "henge-gicstate: no arm_gic at /machine/intc\n");
+        return;
+    }
+    if (cpu < 0 || cpu >= s->num_cpu) {
+        return;
+    }
+    fprintf(stderr, "henge-gicstate: cpu%d runprio=%d curpend=%d pmask=%d ctlr=%x active:",
+            cpu, s->running_priority[cpu], s->current_pending[cpu],
+            s->priority_mask[cpu], s->ctlr);
+    int shown = 0;
+    for (int i = 0; i < GIC_MAXIRQ && shown < 8; i++) {
+        if (s->irq_state[i].active & (1u << cpu)) {
+            fprintf(stderr, " %d", i);
+            shown++;
+        }
+    }
+    fprintf(stderr, " (none)\n");
 }
 
 static void gic_update(GICState *s)
@@ -1523,6 +1574,37 @@ static void gic_dist_writel(void *opaque, hwaddr offset,
             break;
         }
         GIC_DIST_SET_PENDING(irq, mask);
+        {
+            static int t = -1;
+            if (t < 0) t = getenv("HENGE_GICV2_TRACE") != NULL;
+            if (t) fprintf(stderr, "henge-gicv2: t=%lldus SGIR irq=%d mask=%x from_cpu=%d\n",
+                           (long long)g_get_monotonic_time(), irq, mask, cpu);
+            /* 银行化视图：gic_get_best_irq(cpu) 实际读的那些字段，按核分开。
+               QEMU 的 current_cpu 与 gic_get_current_cpu() 并排，验证"访问时上下文"契约。 */
+            {
+                static int b = -1;
+                if (b < 0) b = getenv("HENGE_GICV2_BANK") != NULL;
+                if (b) {
+                    int qc = current_cpu ? (int)current_cpu->cpu_index : -1;
+                    int gc = -1;
+                    int nc = s->num_cpu;
+                    if (s->num_cpu > 1 && current_cpu)
+                        gc = (int)current_cpu->cpu_index - s->first_cpu_index;
+                    for (int c = 0; c < nc; c++) {
+                        fprintf(stderr,
+                                "henge-bank: t=%lldus irq=%d cur_cpu=%d gic_cpu=%d | "
+                                "cpu%d pend=%d en=%d grp=%d prio=%d pmask=%d run=%d curpend=%d\n",
+                                (long long)g_get_monotonic_time(), irq, qc, gc, c,
+                                (s->irq_state[irq].pending & (1 << c)) ? 1 : 0,
+                                GIC_DIST_TEST_ENABLED(irq, 1 << c) ? 1 : 0,
+                                GIC_DIST_TEST_GROUP(irq, 1 << c) ? 1 : 0,
+                                gic_get_priority(s, irq, c),
+                                s->priority_mask[c], s->running_priority[c],
+                                s->current_pending[c]);
+                    }
+                }
+            }
+        }
         target_cpu = ctz32(mask);
         while (target_cpu < GIC_NCPU) {
             s->sgi_pending[irq][target_cpu] |= (1 << cpu);

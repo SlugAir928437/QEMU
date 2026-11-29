@@ -81,6 +81,8 @@ option('hvf', type: 'feature', value: 'auto',
        description: 'HVF acceleration support')
 option('nitro', type: 'feature', value: 'auto',
        description: 'Nitro acceleration support')
+option('henge', type: 'feature', value: 'auto',
+       description: 'Henge/Hv ARM64->ARM64 DBT acceleration support')
 option('gzvm', type: 'feature', value: 'auto',
        description: 'GZVM acceleration support (aarch64)')
 option('gunyah', type: 'feature', value: 'auto',

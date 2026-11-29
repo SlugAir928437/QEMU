@@ -41,6 +41,8 @@
 #include "hw/core/boards.h"
 #include "system/xen.h"
 #include "system/kvm.h"
+#include "system/henge-accel.h"
+#include "system/henge-engine.h"
 #include "system/tcg.h"
 #include "system/qtest.h"
 #include "system/physmem.h"
@@ -3314,6 +3316,43 @@ static MemTxResult flatview_write_continue(FlatView *fv, hwaddr addr,
     return result;
 }
 
+/*
+ * Audit counters for the two DMA->self-modifying-code hooks.
+ *
+ * They exist because "the hook is in place" and "the hook covers the path real
+ * devices take" are different claims, and only a counter tells them apart.  Run
+ * a boot that reads a file off a virtio disk and compare the two numbers: the
+ * mapped-DMA figure must be the one that tracks disk traffic, because
+ * virtqueue_map_desc() hands the backend a host pointer and never calls
+ * flatview_write().  If the flatview figure were the large one instead, the
+ * unmap hook would merely be duplicating it.
+ *
+ * Printed on powers of two so a whole boot costs ~20 lines and the order of
+ * magnitude is readable at a glance, rather than needing a post-processing step
+ * on a log with millions of entries.
+ */
+#ifdef CONFIG_HENGE
+static struct {
+    uint64_t hits, bytes;
+    uint64_t last_report;
+} henge_dma[2];   /* [0] = flatview_write path, [1] = address_space_unmap path */
+
+static void henge_dma_account(bool mapped, uint64_t bytes)
+{
+    unsigned i = mapped ? 1 : 0;
+
+    henge_dma[i].hits++;
+    henge_dma[i].bytes += bytes;
+    if (henge_tracing(HENGE_TRACE_DMA) &&
+        henge_dma[i].hits >= henge_dma[i].last_report) {
+        henge_dma[i].last_report = henge_dma[i].hits * 2;
+        fprintf(stderr, "henge: dma[%s] %" PRIu64 " calls, %" PRIu64 " bytes\n",
+                mapped ? "map/unmap" : "flatview", henge_dma[i].hits,
+                henge_dma[i].bytes);
+    }
+}
+#endif /* CONFIG_HENGE */
+
 /* Called from RCU critical section.  */
 static MemTxResult flatview_write(FlatView *fv, hwaddr addr, MemTxAttrs attrs,
                                   const void *buf, hwaddr len)
@@ -3327,6 +3366,34 @@ static MemTxResult flatview_write(FlatView *fv, hwaddr addr, MemTxAttrs attrs,
     if (!flatview_access_allowed(mr, attrs, mr_addr, l)) {
         return MEMTX_ACCESS_ERROR;
     }
+    /*
+     * A RAM write that reached here did not come from the guest CPU running
+     * under this accelerator -- the engine stores straight into host memory --
+     * so it is a device DMA, a monitor write or migration.  The engine has to
+     * hear about it or it keeps executing translations of bytes that just
+     * changed: the DMA->self-modifying-code hole.
+     *
+     * This is one of TWO hooks, and the smaller one.  It covers devices that
+     * use dma_memory_write/read (which land in address_space_write/read), the
+     * monitor, and migration.  It does NOT cover the virtio data plane:
+     * virtqueue_map_desc() calls dma_memory_map(), gets a host pointer back
+     * from address_space_map(), and the backend memcpy()s into it -- no write
+     * hook runs anywhere.  That path is caught in address_space_unmap()
+     * instead; see henge_dma_unmap_written() there.
+     *
+     * The DIRTY_MEMORY_CODE path in invalidate_and_set_dirty() is not an
+     * option either: it asserts tcg_enabled(), and here `addr` is still the
+     * guest physical address the engine keys its pages by, which is what the
+     * engine actually wants.
+     *
+     * Guarded on RAM, so MMIO writes never reach the engine's table lookup.
+     */
+#ifdef CONFIG_HENGE
+    if (henge_enabled() && memory_access_is_direct(mr, true, attrs)) {
+        hv_engine_dma_written(henge_accel_machine(), addr, l);
+        henge_dma_account(false, l);
+    }
+#endif
     return flatview_write_continue(fv, addr, attrs, buf, len,
                                    mr_addr, l, mr);
 }
@@ -3785,6 +3852,55 @@ void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
     mr = memory_region_from_host(buffer, &addr1);
     if (mr != NULL) {
         if (is_write) {
+            /*
+             * The DMA->self-modifying-code hook that actually covers virtio.
+             *
+             * A device that used dma_memory_map() wrote into `buffer` with a
+             * plain memcpy: no write hook ran, and the engine is still holding
+             * translations of those bytes.  This is the only point in the
+             * lifetime of the mapping that knows both the pointer and how much
+             * of it the device actually touched, so it is where the engine has
+             * to be told.  The pointer->PA lookup is QEMU's own
+             * qemu_ram_block_from_host() (below), not a hand-rolled scan:
+             * a memfd/file-backed block is mapped outside the window the
+             * accelerator recorded at mirror time, so range scanning missed
+             * it silently and left a stale translation behind.
+             *
+             * Order matters: invalidate first, then let
+             * invalidate_and_set_dirty() update the migration bitmap.  That
+             * function is not a substitute for this call -- its
+             * DIRTY_MEMORY_CODE branch (the one that could invalidate code) is
+             * asserted TCG-only, and under henge the mask is zero anyway, so
+             * the engine would never hear about the write.
+             */
+#ifdef CONFIG_HENGE
+            if (henge_enabled()) {
+                /*
+                 * Use QEMU's own reverse map instead of scanning host pointer
+                 * ranges by hand.  qemu_ram_block_from_host() is the
+                 * authoritative answer for "which RAMBlock does this pointer
+                 * belong to, and at what offset", and it is what every other
+                 * device model in the tree uses (virtio-balloon, virtio-gpu,
+                 * hv-balloon).
+                 */
+                if (getenv("HV_DMA_DEBUG")) {
+                    RAMBlock *dbg_rb;
+                    ram_addr_t dbg_off = 0;
+
+                    dbg_rb = qemu_ram_block_from_host(buffer, false, &dbg_off);
+                    fprintf(stderr,
+                            "DMAhost mr=%s addr1=0x%" PRIx64
+                            " rb->offset=0x%" PRIx64 " rb_off=0x%" PRIx64
+                            " len=0x%" PRIx64 "\n",
+                            mr->name, (uint64_t)addr1,
+                            dbg_rb ? (uint64_t)dbg_rb->offset : 0,
+                            (uint64_t)dbg_off, (uint64_t)access_len);
+                }
+                if (hv_engine_dma_written_mr(mr, addr1, access_len)) {
+                    henge_dma_account(true, access_len);
+                }
+            }
+#endif /* CONFIG_HENGE */
             invalidate_and_set_dirty(mr, addr1, access_len);
         }
         if (xen_map_cache_enabled()) {

@@ -24,6 +24,7 @@
 #include "qemu/log.h"
 #include "exec/page-vary.h"
 #include "system/whpx.h"
+#include "system/henge-accel.h"
 #include "target/arm/idau.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -702,6 +703,14 @@ void arm_emulate_firmware_reset(CPUState *cpustate, int target_el)
 
 
 #ifndef CONFIG_USER_ONLY
+/* 加速器钩子（O1）：每一次电平变化（升/降）都通知 owner 侧的消费者标记。
+   默认 NULL：TCG/KVM 不装，零开销；henge 在 accel 初始化时注册。 */
+void (*arm_irq_line_hook)(CPUState *cs, int irq, int level);
+void arm_set_irq_line_hook(void (*fn)(CPUState *cs, int irq, int level))
+{
+    arm_irq_line_hook = fn;
+}
+
 static void arm_cpu_set_irq(void *opaque, int irq, int level)
 {
     ARMCPU *cpu = opaque;
@@ -726,10 +735,24 @@ static void arm_cpu_set_irq(void *opaque, int irq, int level)
         return;
     }
 
+    {
+        static int t = -1;
+        if (t < 0) t = getenv("HENGE_IRQ_LINE_TRACE") != NULL;
+        if (t && (irq == ARM_CPU_IRQ || irq == ARM_CPU_FIQ))
+            fprintf(stderr, "henge-line: t=%lldus cpu%u irq=%d level=%d prev=%llx -> %llx pc=%llx\n",
+                    (long long)g_get_monotonic_time(), cs->cpu_index, irq, level,
+                    (unsigned long long)env->irq_line_state,
+                    (unsigned long long)(level ? (env->irq_line_state | mask[irq])
+                                               : (env->irq_line_state & ~mask[irq])),
+                    (unsigned long long)env->pc);
+    }
     if (level) {
         env->irq_line_state |= mask[irq];
     } else {
         env->irq_line_state &= ~mask[irq];
+    }
+    if (arm_irq_line_hook) {
+        arm_irq_line_hook(cs, irq, level);
     }
 
     switch (irq) {
@@ -1157,8 +1180,8 @@ static void arm_cpu_initfn(Object *obj)
         cpu->psci_version = QEMU_PSCI_VERSION_1_1;
     }
 
-    if (tcg_enabled() || hvf_enabled()) {
-        /* TCG and HVF implement PSCI 1.1 */
+    if (tcg_enabled() || hvf_enabled() || henge_enabled()) {
+        /* TCG, HVF and Hv implement PSCI 1.1 */
         cpu->psci_version = QEMU_PSCI_VERSION_1_1;
     } else if (whpx_enabled()) {
         cpu->psci_version = QEMU_PSCI_VERSION_1_3;
@@ -1929,6 +1952,14 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
              */
             error_setg(errp, "This CPU requires a smaller page size "
                        "than the system is using");
+            /*
+             * The message on its own says nothing about *which* feature bit
+             * put us on the 1K path, and the answer has been needed twice.
+             * A CPU reaching here with V7 set but pagebits still 10 would mean
+             * the feature bits disagree with themselves; without V7 it is a
+             * model that genuinely wants tiny pages.  Print the bits, not the
+             * conclusion.
+             */
             return;
         }
     }

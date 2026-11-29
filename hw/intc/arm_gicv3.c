@@ -16,6 +16,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/henge-engine.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
 #include "hw/intc/arm_gicv3.h"
@@ -246,8 +248,20 @@ static void gicv3_redist_update_noirqset(GICv3CPUState *cs)
  */
 void gicv3_redist_update(GICv3CPUState *cs)
 {
+    int64_t t0 = getenv("HENGE_IAR_SPLIT") ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
     gicv3_redist_update_noirqset(cs);
+    int64_t t1 = t0 ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
     gicv3_cpuif_update(cs);
+    if (t0) {
+        int64_t t2 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        static uint64_t rn, rsum, csum, rmax;
+        uint64_t r = (uint64_t)(t1 - t0), c = (uint64_t)(t2 - t1);
+        rn++; rsum += r; csum += c; if (r > rmax) rmax = r;
+        if ((rn % 256) == 0)
+            fprintf(stderr, "henge-redistsplit: n=%llu scan_avg=%lluns cpuif_avg=%lluns scan_max=%lluns\n",
+                    (unsigned long long)rn, (unsigned long long)(rsum / rn),
+                    (unsigned long long)(csum / rn), (unsigned long long)rmax);
+    }
 }
 
 /* Update the GIC status after state in the distributor has
@@ -379,6 +393,18 @@ static void gicv3_set_irq(void *opaque, int irq, int level)
      *  ...
      */
     GICv3State *s = opaque;
+
+    /* 影子镜像：入口 tap（影子领先 QEMU 的窗口是已知咨询级瞬态；settle 点复核等价）。 */
+#ifdef CONFIG_HENGE
+    if (henge_gic_taps_active()) {
+        if (irq < (s->num_irq - GIC_INTERNAL)) {
+            henge_shadow_spi(irq + GIC_INTERNAL, level);
+        } else {
+            int idx = irq - (s->num_irq - GIC_INTERNAL);
+            henge_shadow_ppi(idx / GIC_INTERNAL, idx % GIC_INTERNAL, level);
+        }
+    }
+#endif
 
     if (irq < (s->num_irq - GIC_INTERNAL)) {
         /* external interrupt (SPI) */
