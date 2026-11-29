@@ -30,8 +30,13 @@
 #include <termios.h>
 
 #ifdef __BIONIC__
-/* MFD_CLOEXEC lives here on bionic; memfd_create() itself is declared in
- * <sys/mman.h>, which osdep.h already pulls in. */
+/*
+ * MFD_CLOEXEC lives here on bionic.  Do NOT rely on <sys/mman.h> declaring
+ * memfd_create(): bionic only declares it for __ANDROID_API__ >= 30, and this
+ * tree builds with __ANDROID_API__=24.  The call site below goes through
+ * syscall(__NR_memfd_create) instead, which works on any Android kernel that
+ * has the syscall regardless of the API level the app is compiled against.
+ */
 #include <linux/memfd.h>
 #endif
 
@@ -1032,8 +1037,20 @@ int qemu_shm_alloc(size_t size, Error **errp)
      * qemu_memfd_check() and calls qemu_memfd_create() when it passes; only a
      * failure lands here.  Implementing it with memfd rather than returning
      * "unsupported" keeps that fallback actually able to catch.
+     *
+     * Use the raw syscall rather than memfd_create(): bionic only declares the
+     * libc wrapper for __ANDROID_API__ >= 30, while this tree compiles with
+     * API 24, so the wrapper is an implicit declaration (an error in C99).
+     * The kernel entry point is the same one the wrapper uses.
      */
-    fd = memfd_create(shm_name->str, MFD_CLOEXEC);
+    (void)oflag;
+    (void)mode;
+#ifdef __NR_memfd_create
+    fd = syscall(__NR_memfd_create, shm_name->str, MFD_CLOEXEC);
+#else
+    errno = ENOSYS;
+    fd = -1;
+#endif
     if (fd < 0) {
         error_setg_errno(errp, errno,
                          "failed to create anonymous shared memory");
