@@ -903,9 +903,7 @@ MemTxResult gicv3_dist_write(void *opaque, hwaddr offset, uint64_t data,
                              unsigned size, MemTxAttrs attrs)
 {
     GICv3State *s = (GICv3State *)opaque;
-#ifdef CONFIG_HENGE
     if (henge_gic_taps_active()) henge_shadow_dist(offset, data, size);
-#endif
     bool r;
 
     switch (size) {
@@ -939,9 +937,7 @@ MemTxResult gicv3_dist_write(void *opaque, hwaddr offset, uint64_t data,
     } else {
         trace_gicv3_dist_write(offset, data, size, attrs.secure);
     }
-#ifdef CONFIG_HENGE
     if (henge_gic_taps_active()) henge_shadow_inflight_done();
-#endif
     return MEMTX_OK;
 }
 

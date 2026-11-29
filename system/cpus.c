@@ -584,7 +584,9 @@ void bql_lock_impl(const char *file, int line)
     bql_lock_fn(&bql, file, line);
     if (getenv("HENGE_BQL")) {
         henge_bql_start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-        henge_bql_holder = (int)gettid();
+        /* qemu_get_thread_id(), not gettid(): bionic only declares the latter
+         * from API 30 and this tree builds with API 24. */
+        henge_bql_holder = (int)qemu_get_thread_id();
     }
 }
 

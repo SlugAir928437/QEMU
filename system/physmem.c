@@ -3331,7 +3331,6 @@ static MemTxResult flatview_write_continue(FlatView *fv, hwaddr addr,
  * magnitude is readable at a glance, rather than needing a post-processing step
  * on a log with millions of entries.
  */
-#ifdef CONFIG_HENGE
 static struct {
     uint64_t hits, bytes;
     uint64_t last_report;
@@ -3351,7 +3350,6 @@ static void henge_dma_account(bool mapped, uint64_t bytes)
                 henge_dma[i].bytes);
     }
 }
-#endif /* CONFIG_HENGE */
 
 /* Called from RCU critical section.  */
 static MemTxResult flatview_write(FlatView *fv, hwaddr addr, MemTxAttrs attrs,
@@ -3388,12 +3386,10 @@ static MemTxResult flatview_write(FlatView *fv, hwaddr addr, MemTxAttrs attrs,
      *
      * Guarded on RAM, so MMIO writes never reach the engine's table lookup.
      */
-#ifdef CONFIG_HENGE
     if (henge_enabled() && memory_access_is_direct(mr, true, attrs)) {
         hv_engine_dma_written(henge_accel_machine(), addr, l);
         henge_dma_account(false, l);
     }
-#endif
     return flatview_write_continue(fv, addr, attrs, buf, len,
                                    mr_addr, l, mr);
 }
@@ -3873,7 +3869,6 @@ void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
              * asserted TCG-only, and under henge the mask is zero anyway, so
              * the engine would never hear about the write.
              */
-#ifdef CONFIG_HENGE
             if (henge_enabled()) {
                 /*
                  * Use QEMU's own reverse map instead of scanning host pointer
@@ -3900,7 +3895,6 @@ void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
                     henge_dma_account(true, access_len);
                 }
             }
-#endif /* CONFIG_HENGE */
             invalidate_and_set_dirty(mr, addr1, access_len);
         }
         if (xen_map_cache_enabled()) {

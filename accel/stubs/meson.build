@@ -1,5 +1,6 @@
 stub_ss.add(files(
   'gunyah-stub.c',
+  'henge-stub.c',
   'hvf-stub.c',
   'kvm-stub.c',
   'nitro-stub.c',

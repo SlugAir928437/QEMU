@@ -117,12 +117,14 @@ void hmp_mouse_abs(Monitor *mon, const QDict *qdict)
  */
 void hmp_henge_irq(Monitor *mon, const QDict *qdict)
 {
-#ifndef CONFIG_HENGE
-    (void)qdict;
-    monitor_printf(mon, "henge accelerator is not available on this target\n");
-#else
     CPUState *cs;
     int any = 0;
+
+    (void)qdict;
+    if (!henge_enabled()) {
+        monitor_printf(mon, "henge accelerator is not available on this target\n");
+        return;
+    }
 
     monitor_printf(mon, "cpu halted  qemu   engine   pstate     pc\n");
 
@@ -169,7 +171,6 @@ void hmp_henge_irq(Monitor *mon, const QDict *qdict)
         monitor_printf(mon, "\nA line the engine sees but the guest never takes means WFI "
                             "can never block: the vCPU spins at full host speed.\n");
     }
-#endif /* CONFIG_HENGE */
 }
 
 void hmp_mouse_button(Monitor *mon, const QDict *qdict)

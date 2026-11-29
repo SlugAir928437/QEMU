@@ -5,9 +5,10 @@
  * for "where does guest RAM come from".  Under QEMU that one thing changes
  * owner, so the contract is deliberately small.
  *
- * This header is for QEMU translation units only.  It must not include
- * engine/core/*.h: those define the HvCpu layout (2.2 MB of inline TLB), pull
- * in <pthread.h> and friends, and have no business in QEMU's compile units.
+ * This header is for QEMU translation units only.  It must not include the
+ * engine's core headers: those define the HvCpu layout (2.2 MB of inline TLB),
+ * pull in <pthread.h> and friends, and have no business in QEMU's compile
+ * units.
  * accel/henge/henge-engine.c is the one file that sees both worlds, and it
  * _Static_asserts that the prototypes below match the engine's byte for byte
  * (a stale copy of these declarations is otherwise a silent ABI mismatch that
@@ -45,6 +46,9 @@ typedef struct CPUState CPUState;
  * heap-allocated by the engine, never by QEMU. */
 typedef struct HvMachine HvMachine;
 typedef struct HvCpu HvCpu;
+/* Named by hv_gicv3_hppi_inputs() below; defined in engine/devices/gicv3.h,
+ * which QEMU translation units never include. */
+struct HvGic;
 
 /* ---- engine exit codes (mirror the HvExitReason enum in core/cpu.h) ----
  *

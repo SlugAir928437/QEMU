@@ -57,12 +57,17 @@ if 'CONFIG_HENGE' in accelerators
     ),
     include_directories: henge_engine_inc,
     c_args: henge_engine_args,
+    # Built only when a binary actually links the accelerator: `accelerators`
+    # is a host-level list, so an aarch64 host building a different guest
+    # (ia64/x86) would otherwise compile the whole engine for nothing.
+    build_by_default: false,
   )
 
   henge_mmu_lib = static_library('henge-mmu',
     files('engine/core/mmu.c'),
     include_directories: henge_engine_inc,
     c_args: henge_engine_args + ['-mgeneral-regs-only'],
+    build_by_default: false,
   )
 
   # sourceset.add() takes files, generated files and Dependency objects, not
@@ -75,6 +80,7 @@ if 'CONFIG_HENGE' in accelerators
   # assembler, so keep it empty.
   henge_asm_lib = static_library('henge-asm',
     files('engine/host/enter_elf.S'),
+    build_by_default: false,
   )
 
   henge_ss.add(declare_dependency(
@@ -94,4 +100,8 @@ henge_ss.add(files(
   'henge-cpu.c',
 ))
 
-system_ss.add_all(when: 'CONFIG_HENGE', if_true: henge_ss)
+# specific_ss, not system_ss: henge-cpu.c/henge-accel-ops.c include target/arm
+# headers, and CONFIG_HENGE is a per-target switch (accelerator_targets maps it
+# to aarch64-softmmu only).  system_ss sources are compiled once into libsystem
+# with config-host and CONFIG_* poisoned, which is exactly what this avoids.
+specific_ss.add_all(when: 'CONFIG_HENGE', if_true: henge_ss)

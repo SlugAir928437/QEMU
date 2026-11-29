@@ -1561,10 +1561,8 @@ static MemTxResult gicv3_its_translation_write(void *opaque, hwaddr offset,
 
     switch (offset) {
     case GITS_TRANSLATER:
-#ifdef CONFIG_HENGE
         if (henge_gic_taps_active())
             henge_shadow_its_msi((uint32_t)attrs.requester_id, (uint32_t)data);
-#endif
         if (s->ctlr & R_GITS_CTLR_ENABLED_MASK) {
             result = do_process_its_cmd(s, attrs.requester_id, data, NONE);
         }
@@ -1876,9 +1874,7 @@ static MemTxResult gicv3_its_write(void *opaque, hwaddr offset, uint64_t data,
     bool result;
 
     /* 影子镜像：GITS 帧写（CTLR/CBASER/CWRITER/TRANSLATER）。 */
-#ifdef CONFIG_HENGE
     if (henge_gic_taps_active()) henge_shadow_its_mmio(offset, data, size);
-#endif
 
     switch (size) {
     case 4:

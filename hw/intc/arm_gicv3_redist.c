@@ -772,14 +772,12 @@ MemTxResult gicv3_redist_write(void *opaque, hwaddr offset, uint64_t data,
                                unsigned size, MemTxAttrs attrs)
 {
     GICv3RedistRegion *region = opaque;
-#ifdef CONFIG_HENGE
     if (henge_gic_taps_active()) {
         uint32_t rsz = gicv3_redist_size(region->gic);
         uint32_t scpu = region->cpuidx + offset / rsz;
         uint32_t inner = offset % rsz;
         henge_shadow_redist(scpu, inner >= 0x10000, inner & 0xffff, data, size);
     }
-#endif
     GICv3State *s = region->gic;
     GICv3CPUState *cs;
     MemTxResult r;
@@ -831,9 +829,7 @@ MemTxResult gicv3_redist_write(void *opaque, hwaddr offset, uint64_t data,
         trace_gicv3_redist_write(gicv3_redist_affid(cs), offset, data,
                                  size, attrs.secure);
     }
-#ifdef CONFIG_HENGE
     if (henge_gic_taps_active()) henge_shadow_inflight_done();
-#endif
     return r;
 }
 

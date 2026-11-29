@@ -395,7 +395,6 @@ static void gicv3_set_irq(void *opaque, int irq, int level)
     GICv3State *s = opaque;
 
     /* 影子镜像：入口 tap（影子领先 QEMU 的窗口是已知咨询级瞬态；settle 点复核等价）。 */
-#ifdef CONFIG_HENGE
     if (henge_gic_taps_active()) {
         if (irq < (s->num_irq - GIC_INTERNAL)) {
             henge_shadow_spi(irq + GIC_INTERNAL, level);
@@ -404,7 +403,6 @@ static void gicv3_set_irq(void *opaque, int irq, int level)
             henge_shadow_ppi(idx / GIC_INTERNAL, idx % GIC_INTERNAL, level);
         }
     }
-#endif
 
     if (irq < (s->num_irq - GIC_INTERNAL)) {
         /* external interrupt (SPI) */
