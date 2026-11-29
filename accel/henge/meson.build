@@ -105,3 +105,12 @@ henge_ss.add(files(
 # to aarch64-softmmu only).  system_ss sources are compiled once into libsystem
 # with config-host and CONFIG_* poisoned, which is exactly what this avoids.
 specific_ss.add_all(when: 'CONFIG_HENGE', if_true: henge_ss)
+
+# The stubs must live here too, NOT in accel/stubs (which feeds libqemuutil).
+# libqemuutil.a is a plain archive on the link line, while libqemu-<target>.a is
+# pulled in with --whole-archive; if both define henge_accel_machine() the stub
+# member is extracted first and the real definition then collides with it.
+# Keeping the stub in specific_ss with if_false means exactly one of the two
+# goes into the target archive.  Same shape as target/arm/meson.build's
+# CONFIG_KVM if_false kvm-stub.c.
+specific_ss.add(when: 'CONFIG_HENGE', if_false: files('henge-stub.c'))

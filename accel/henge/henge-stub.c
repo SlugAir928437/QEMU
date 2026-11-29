@@ -1,14 +1,16 @@
 /*
  * Henge accelerator stubs
  *
- * Target-independent system code (libsystem) is compiled once and may call
- * the henge entry points behind henge_enabled() / henge_gic_taps_active().
- * For targets that do not link the accelerator those references still have
- * to resolve, exactly like kvm-stub.c provides kvm_allowed.
+ * Target-independent system code (libsystem, libsystem_<arch>) may call the
+ * henge entry points behind henge_enabled() / henge_gic_taps_active().  For
+ * targets that do not link the accelerator those references still have to
+ * resolve, exactly like kvm-stub.c provides kvm_allowed.
  *
- * The real objects live in specific_ss (aarch64-softmmu only); when they are
- * linked they define every symbol below, so this object is never pulled out
- * of libqemuutil.
+ * This file is added to specific_ss with `when: 'CONFIG_HENGE', if_false`, so
+ * a given target archive contains either the real accel objects or this one --
+ * never both.  (Putting it in accel/stubs, i.e. libqemuutil.a, made the linker
+ * pull the stub first and then collide with the real definitions coming from
+ * the --whole-archive of libqemu-<target>.a.)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

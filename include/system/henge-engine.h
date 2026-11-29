@@ -282,7 +282,7 @@ void hv_engine_dump_code(HvCpu *cpu, uint64_t va);
  * compiled without COMPILING_PER_TARGET -- so it cannot name CONFIG_HENGE, and
  * its object is linked into arm-softmmu as well as aarch64-softmmu.  Both entry
  * points therefore exist unconditionally: the real ones live in
- * accel/henge/henge-accel-ops.c, and accel/stubs/henge-stub.c supplies
+ * accel/henge/henge-accel-ops.c, and accel/henge/henge-stub.c supplies
  * do-nothing versions for the targets that do not link the accelerator.
  */
 void henge_debug_dump_code(int cpu_index);
