@@ -25,6 +25,7 @@
 #include "target/arm/internals.h"
 #include "system/tcg.h"
 #include "system/qtest.h"
+#include "system/henge-engine.h"
 
 static void henge_sgi_alarm_consume(GICv3CPUState *cs, uint32_t intid);
 static void henge_sgi_alarm_check(GICv3CPUState *cs);
@@ -1104,19 +1105,17 @@ static void henge_sgi_alarm_check(GICv3CPUState *ocs)
             (unsigned)icc_highest_active_prio(ocs),
             (unsigned)ocs->icc_pmr_el1,
             (int)(ocs->icc_igrpen[GICV3_G1NS] & 1), ocs->gic->gicd_ctlr);
-#ifdef CONFIG_HENGE
     {
-        extern uint64_t henge_engine_pc[8];
-        extern uint64_t henge_engine_daif[8];
-        { extern void henge_debug_dump_code(int); henge_debug_dump_code((int)ci); }
+        uint64_t epc = 0, edaif = 0;
+
+        henge_debug_dump_code((int)ci);
+        henge_engine_pc_daif((int)ci, &epc, &edaif);
         if (ci < 8)
             fprintf(stderr, "  sgialarm-detail: cpu%u engine_pc=%llx daif=%llx "
                     "kernel=%d\n", ci,
-                    (unsigned long long)henge_engine_pc[ci],
-                    (unsigned long long)henge_engine_daif[ci],
-                    !!(henge_engine_pc[ci] >> 63));
+                    (unsigned long long)epc, (unsigned long long)edaif,
+                    !!(epc >> 63));
     }
-#endif
 }
 
 static bool icc_no_enabled_hppi(GICv3CPUState *cs)

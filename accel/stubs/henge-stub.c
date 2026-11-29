@@ -114,3 +114,19 @@ void henge_shadow_its_msi(uint32_t devid, uint32_t eventid)
     (void)devid;
     (void)eventid;
 }
+
+void henge_debug_dump_code(int cpu_index)
+{
+    (void)cpu_index;
+}
+
+void henge_engine_pc_daif(int cpu_index, uint64_t *pc, uint64_t *daif)
+{
+    (void)cpu_index;
+    if (pc) {
+        *pc = 0;
+    }
+    if (daif) {
+        *daif = 0;
+    }
+}

@@ -1262,6 +1262,7 @@ static void henge_kick_vcpu_thread(CPUState *cs)
 }
 
 extern uint64_t henge_engine_pc[8];
+extern uint64_t henge_engine_daif[8];
 
 void henge_debug_dump_code(int cpu_index)
 {
@@ -1269,6 +1270,23 @@ void henge_debug_dump_code(int cpu_index)
     if (cs && cs->opaque && cpu_index >= 0 && cpu_index < 8) {
         hv_engine_dump_code((HvCpu *)cs->opaque, henge_engine_pc[cpu_index]);
     }
+}
+
+/* Live engine-side PC/DAIF, read by the GIC alarm diagnostic.  Kept as a call
+ * rather than an extern array so the arm-softmmu object that reads it does not
+ * have to link the engine. */
+void henge_engine_pc_daif(int cpu_index, uint64_t *pc, uint64_t *daif)
+{
+    if (!pc || !daif) {
+        return;
+    }
+    if (cpu_index < 0 || cpu_index >= 8) {
+        *pc = 0;
+        *daif = 0;
+        return;
+    }
+    *pc = henge_engine_pc[cpu_index];
+    *daif = henge_engine_daif[cpu_index];
 }
 
 static bool henge_vcpu_thread_is_idle(CPUState *cs)

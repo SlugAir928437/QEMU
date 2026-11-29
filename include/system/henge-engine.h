@@ -271,8 +271,22 @@ void hv_gicv3_hppi_inputs(struct HvGic *g, int c, int intid, int *pending, int *
 extern int henge_auth_wake[8];
 extern uint64_t henge_auth_wake_n[8];
 int henge_gic_hppi_is_lpi(int cpu_index);
+uint64_t henge_gic_propbaser(int cpu_index);
 uint64_t henge_gic_pendbaser(int cpu_index);
 void hv_engine_dump_code(HvCpu *cpu, uint64_t va);
+
+/*
+ * Accelerator-side diagnostics that hw/intc/arm_gicv3_cpuif.c wants.
+ *
+ * That file lives in the per-base-arch archive (libsystem_arm), which is
+ * compiled without COMPILING_PER_TARGET -- so it cannot name CONFIG_HENGE, and
+ * its object is linked into arm-softmmu as well as aarch64-softmmu.  Both entry
+ * points therefore exist unconditionally: the real ones live in
+ * accel/henge/henge-accel-ops.c, and accel/stubs/henge-stub.c supplies
+ * do-nothing versions for the targets that do not link the accelerator.
+ */
+void henge_debug_dump_code(int cpu_index);
+void henge_engine_pc_daif(int cpu_index, uint64_t *pc, uint64_t *daif);
 
 /* Read back what the engine currently believes the two input lines are.
  *
