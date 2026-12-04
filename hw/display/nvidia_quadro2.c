@@ -1103,10 +1103,9 @@ static bool nv15_has_tiles(NVIDIAQuadro2State *s)
     return false;
 }
 
-static bool nv15_graphic_update(void *opaque)
+static void nv15_graphic_update(void *opaque)
 {
     NVIDIAQuadro2State *s = opaque;
-    bool complete;
 
     s->vga.scanout_map = nv15_native_mode(&s->vga) && nv15_has_tiles(s) &&
                           ((s->vga.gr[VGA_GFX_MODE] >> 5) & 3) >= 2 ?
@@ -1115,11 +1114,10 @@ static bool nv15_graphic_update(void *opaque)
                               s->cursor_image_size : 0;
     s->vga.cursor_dirty_offset = s->cursor_image_offset;
     s->vga.cursor_dirty_valid = false;
-    complete = s->vga.hw_ops->gfx_update(&s->vga);
+    s->vga.hw_ops->gfx_update(&s->vga);
     s->vga.scanout_map = NULL;
     nv15_cursor_update_host_dirty(s, !s->vga.cursor_dirty_valid ||
                                     s->vga.cursor_image_dirty);
-    return complete;
 }
 
 static void nv15_graphic_text_update(void *opaque, uint32_t *text)

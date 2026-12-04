@@ -676,10 +676,9 @@ static uint64_t ati_scanout_map(VGACommonState *vga, uint32_t address,
     return offset;
 }
 
-static bool ati_graphic_update(void *opaque)
+static void ati_graphic_update(void *opaque)
 {
     ATIVGAState *s = opaque;
-    bool complete;
 
     s->vga.scanout_map = (s->regs.crtc_offset_cntl & CRTC_TILE_EN) &&
                           s->mode && s->vga.get_bpp(&s->vga) >= 8 ?
@@ -692,11 +691,10 @@ static bool ati_graphic_update(void *opaque)
                               s->cursor_image_size : 0;
     s->vga.cursor_dirty_offset = s->cursor_image_offset;
     s->vga.cursor_dirty_valid = false;
-    complete = s->vga.hw_ops->gfx_update(&s->vga);
+    s->vga.hw_ops->gfx_update(&s->vga);
     s->vga.scanout_map = NULL;
     ati_cursor_update_host_dirty(s, false, !s->vga.cursor_dirty_valid ||
                                            s->vga.cursor_image_dirty);
-    return complete;
 }
 
 static void ati_graphic_text_update(void *opaque, uint32_t *text)
