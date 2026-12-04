@@ -15,6 +15,14 @@ config IDE_PCI
     select IDE_BUS
     select IDE_DEV
 
+config IDE_82468GX
+    bool
+    select IDE_PCI
+
+config IDE_CMD649
+    bool
+    select IDE_PCI
+
 config IDE_ISA
     bool
     depends on ISA_BUS

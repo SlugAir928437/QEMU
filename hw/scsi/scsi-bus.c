@@ -1029,6 +1029,26 @@ int32_t scsi_req_enqueue(SCSIRequest *req)
     return rc;
 }
 
+void scsi_req_enqueue_deferred(SCSIRequest *req)
+{
+    req->hba_deferred = true;
+    scsi_req_enqueue_internal(req);
+}
+
+void scsi_req_start_deferred(SCSIRequest *req)
+{
+    int32_t rc;
+
+    assert(req->enqueued && req->hba_deferred && !req->io_canceled);
+    scsi_req_ref(req);
+    req->hba_deferred = false;
+    rc = req->ops->send_command(req, req->cmd.buf);
+    if (rc && req->enqueued && !req->io_canceled) {
+        scsi_req_continue(req);
+    }
+    scsi_req_unref(req);
+}
+
 static void scsi_req_dequeue(SCSIRequest *req)
 {
     trace_scsi_req_dequeue(req->dev->id, req->lun, req->tag);

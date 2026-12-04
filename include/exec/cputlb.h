@@ -180,6 +180,17 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
 void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap);
 
 /**
+ * tlb_flush_by_mmuidx_no_jmp_cache:
+ * @cpu: CPU whose TLB should be flushed
+ * @idxmap: bitmap of MMU indexes to flush
+ *
+ * Flush all entries from the TLB of the specified CPU, for the specified
+ * MMU indexes, but retain the translated jump cache.  Used when only the
+ * data-side translations change (e.g. IA-64 region/TR changes).
+ */
+void tlb_flush_by_mmuidx_no_jmp_cache(CPUState *cpu, MMUIdxMap idxmap);
+
+/**
  * tlb_flush_by_mmuidx_all_cpus_synced:
  * @cpu: Originating CPU of the flush
  * @idxmap: bitmap of MMU indexes to flush
@@ -224,6 +235,21 @@ void tlb_flush_range_by_mmuidx(CPUState *cpu, vaddr addr,
                                vaddr len, MMUIdxMap idxmap,
                                unsigned bits);
 
+/**
+ * tlb_flush_range_by_mmuidx_no_jmp_cache:
+ * @cpu: CPU whose TLB should be flushed
+ * @addr: virtual address of the start of the range to be flushed
+ * @len: length of range to be flushed
+ * @idxmap: bitmap of mmu indexes to flush
+ * @bits: number of significant bits in address
+ *
+ * Same as tlb_flush_range_by_mmuidx(), which never invalidates the jump
+ * cache; provided as an explicit name for callers that require that.
+ */
+void tlb_flush_range_by_mmuidx_no_jmp_cache(CPUState *cpu, vaddr addr,
+                                            vaddr len, MMUIdxMap idxmap,
+                                            unsigned bits);
+
 /* Similarly, with broadcast and syncing. */
 void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *cpu,
                                                vaddr addr,
@@ -251,6 +277,11 @@ static inline void tlb_flush_page_by_mmuidx(CPUState *cpu,
 static inline void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
 {
 }
+
+static inline void tlb_flush_by_mmuidx_no_jmp_cache(CPUState *cpu,
+                                                    MMUIdxMap idxmap)
+{
+}
 static inline void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *cpu,
                                                             vaddr addr,
                                                             MMUIdxMap idxmap)
@@ -274,6 +305,14 @@ tlb_flush_page_bits_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
 static inline void tlb_flush_range_by_mmuidx(CPUState *cpu, vaddr addr,
                                              vaddr len, MMUIdxMap idxmap,
                                              unsigned bits)
+{
+}
+
+static inline void tlb_flush_range_by_mmuidx_no_jmp_cache(CPUState *cpu,
+                                                          vaddr addr,
+                                                          vaddr len,
+                                                          MMUIdxMap idxmap,
+                                                          unsigned bits)
 {
 }
 static inline void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *cpu,

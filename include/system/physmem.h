@@ -39,6 +39,55 @@ uint64_t physical_memory_set_dirty_lebitmap(unsigned long *bitmap,
 
 void physical_memory_dirty_bits_cleared(ram_addr_t start, ram_addr_t length);
 
+/*
+ * RAM-write observer API.  generation() has acquire semantics; changed()
+ * orders a preceding RAM read before its closing sample and reports active
+ * writers.  Call begin()/end() around raw-pointer writes, cancel() if no write
+ * occurred, or advance() after a store serialized against observer reads.
+ */
+uint64_t physical_memory_write_generation(void);
+bool physical_memory_write_generation_changed(uint64_t generation);
+uint64_t physical_memory_write_generation_advance(void);
+
+/* Enable the one-way observer gate before RAM writers run. */
+void physical_memory_write_observer_enable(void);
+
+/*
+ * External RAM writers with retained host mappings use these unconditional
+ * scopes.  A scope opened before observer_enable() remains visible afterwards.
+ */
+extern bool physical_memory_write_observer_active;
+void physical_memory_write_external_begin(void);
+void physical_memory_write_external_end(void);
+void physical_memory_write_external_cancel(void);
+
+/* Pair end/cancel with the observer state sampled by begin. */
+static inline bool physical_memory_write_begin(void)
+{
+    bool observed = qatomic_load_acquire(
+        &physical_memory_write_observer_active);
+
+    if (unlikely(observed)) {
+        physical_memory_write_external_begin();
+    }
+    return observed;
+}
+
+static inline void physical_memory_write_end(bool observed)
+{
+    if (unlikely(observed)) {
+        physical_memory_write_external_end();
+    }
+}
+
+/* Close a scope which is known not to have changed guest RAM. */
+static inline void physical_memory_write_cancel(bool observed)
+{
+    if (unlikely(observed)) {
+        physical_memory_write_external_cancel();
+    }
+}
+
 uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
                                               ram_addr_t length,
                                               unsigned client,

@@ -77,6 +77,11 @@ static void isa_ide_realizefn(DeviceState *dev, Error **errp)
     ide_bus_register_restart_cb(&s->bus);
 }
 
+IDEBus *isa_ide_bus(ISAIDEState *s)
+{
+    return &s->bus;
+}
+
 ISADevice *isa_ide_init(ISABus *bus, int iobase, int iobase2, int irqnum,
                         DriveInfo *hd0, DriveInfo *hd1)
 {

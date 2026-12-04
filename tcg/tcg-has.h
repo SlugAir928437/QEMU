@@ -39,6 +39,9 @@
 #ifndef TCG_TARGET_HAS_v64
 #define TCG_TARGET_HAS_v64              0
 #endif
+#ifndef TCG_TARGET_HAS_mov_vec_i64
+#define TCG_TARGET_HAS_mov_vec_i64      0
+#endif
 #ifndef TCG_TARGET_HAS_v128
 #define TCG_TARGET_HAS_v128             0
 #endif

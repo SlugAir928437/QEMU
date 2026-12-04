@@ -33,6 +33,9 @@ void cpu_list_lock(void);
 void cpu_list_unlock(void);
 unsigned int cpu_list_generation_id_get(void);
 
+/* Number of CPUs currently published in the global CPU list. */
+unsigned int cpu_list_count_get(void);
+
 int cpu_get_free_index(void);
 
 void tcg_iommu_init_notifier_list(CPUState *cpu);

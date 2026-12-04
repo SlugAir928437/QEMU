@@ -401,11 +401,13 @@ static void pic_realize(DeviceState *dev, Error **errp)
     pc->parent_realize(dev, errp);
 }
 
-qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in)
+qemu_irq *i8259_init_pair(ISABus *bus, qemu_irq parent_irq_in,
+                          PICCommonState **master_pic)
 {
     qemu_irq *irq_set;
     DeviceState *dev;
     ISADevice *isadev;
+    PICCommonState *master;
     int i;
 
     irq_set = g_new0(qemu_irq, ISA_NUM_IRQS);
@@ -418,7 +420,11 @@ qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in)
         irq_set[i] = qdev_get_gpio_in(dev, i);
     }
 
-    isa_pic = PIC_COMMON(dev);
+    master = PIC_COMMON(dev);
+    isa_pic = master;
+    if (master_pic) {
+        *master_pic = master;
+    }
 
     isadev = i8259_init_chip(TYPE_I8259, bus, false);
     dev = DEVICE(isadev);
@@ -431,6 +437,11 @@ qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in)
     slave_pic = PIC_COMMON(dev);
 
     return irq_set;
+}
+
+qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in)
+{
+    return i8259_init_pair(bus, parent_irq_in, NULL);
 }
 
 static void i8259_class_init(ObjectClass *klass, const void *data)

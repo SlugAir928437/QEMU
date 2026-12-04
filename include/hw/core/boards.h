@@ -276,6 +276,8 @@ struct MachineClass {
         int default_ipa_size, int max_ipa_size);
 
     BlockInterfaceType block_default_type;
+    /* IF_DEFAULT means to use block_default_type for CD-ROM media too. */
+    BlockInterfaceType block_default_cdrom_type;
     int units_per_default_bus;
     int max_cpus;
     int min_cpus;

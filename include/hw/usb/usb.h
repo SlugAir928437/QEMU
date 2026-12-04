@@ -592,4 +592,7 @@ static inline USBDevice *usb_create_simple(USBBus *bus, const char *name)
     return dev;
 }
 
+/* Create one of the default HID input devices (kbd/mouse/tablet). */
+void usb_create_default_input(USBBus *bus, const char *name);
+
 #endif

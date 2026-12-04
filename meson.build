@@ -3780,6 +3780,7 @@ if have_system or have_user
     'target/arm',
     'target/arm/hvf',
     'target/hppa',
+    'target/ia64',
     'target/i386',
     'target/i386/kvm',
     'target/i386/whpx',
@@ -4681,6 +4682,9 @@ endif
 subdir('scripts')
 subdir('tools')
 subdir('pc-bios')
+if 'ia64-softmmu' in target_dirs
+  subdir('roms/ia64-firmware')
+endif
 subdir('docs')
 subdir('pyvenv')
 # Tests are disabled on emscripten because they rely on host features that aren't

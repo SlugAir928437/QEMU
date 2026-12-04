@@ -366,9 +366,9 @@ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
     }
 }
 
-static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+static void tlb_flush_by_mmuidx_work(CPUState *cpu, MMUIdxMap asked,
+                                     bool flush_jmp_cache)
 {
-    MMUIdxMap asked = data.host_int;
     MMUIdxMap all_dirty, work, to_clean;
     int64_t now = get_clock_realtime();
 
@@ -390,7 +390,9 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    tcg_flush_jmp_cache(cpu);
+    if (flush_jmp_cache) {
+        tcg_flush_jmp_cache(cpu);
+    }
 
     if (to_clean == ALL_MMUIDX_BITS) {
         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
@@ -406,13 +408,28 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
     }
 }
 
+static void tlb_flush_by_mmuidx_async_work(CPUState *cpu,
+                                           run_on_cpu_data data)
+{
+    tlb_flush_by_mmuidx_work(cpu, data.host_int, true);
+}
+
 void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
 {
     tlb_debug("mmu_idx: 0x%" PRIx16 "\n", idxmap);
 
     assert_cpu_is_self(cpu);
 
-    tlb_flush_by_mmuidx_async_work(cpu, RUN_ON_CPU_HOST_INT(idxmap));
+    tlb_flush_by_mmuidx_work(cpu, idxmap, true);
+}
+
+void tlb_flush_by_mmuidx_no_jmp_cache(CPUState *cpu, MMUIdxMap idxmap)
+{
+    tlb_debug("mmu_idx: 0x%" PRIx16 "\n", idxmap);
+
+    assert_cpu_is_self(cpu);
+
+    tlb_flush_by_mmuidx_work(cpu, idxmap, false);
 }
 
 void tlb_flush(CPUState *cpu)
@@ -792,6 +809,17 @@ void tlb_flush_range_by_mmuidx(CPUState *cpu, vaddr addr,
     d.bits = bits;
 
     tlb_flush_range_by_mmuidx_async_0(cpu, d);
+}
+
+void tlb_flush_range_by_mmuidx_no_jmp_cache(CPUState *cpu, vaddr addr,
+                                            vaddr len, MMUIdxMap idxmap,
+                                            unsigned bits)
+{
+    /*
+     * The range flush never invalidates the jump cache: instruction
+     * translations that remain mapped stay valid.
+     */
+    tlb_flush_range_by_mmuidx(cpu, addr, len, idxmap, bits);
 }
 
 void tlb_flush_page_bits_by_mmuidx(CPUState *cpu, vaddr addr,
@@ -1525,6 +1553,37 @@ void *tlb_vaddr_to_host(CPUArchState *env, vaddr addr,
 
     /* No combination of flags are expected by the caller. */
     return flags ? NULL : host;
+}
+
+bool tlb_lookup_full_no_fill(CPUArchState *env, vaddr addr,
+                             MMUAccessType access_type, int mmu_idx,
+                             CPUTLBEntryFull **pfull, bool *from_victim)
+{
+    CPUState *cpu = env_cpu(env);
+    uintptr_t index = tlb_index(cpu, mmu_idx, addr);
+    CPUTLBEntry *entry = tlb_entry(cpu, mmu_idx, addr);
+    uint64_t tlb_addr;
+
+    assert_cpu_is_self(cpu);
+    *from_victim = false;
+    tlb_addr = tlb_read_idx(entry, access_type);
+    if (unlikely(!tlb_hit(tlb_addr, addr))) {
+        /*
+         * Match the next slow-path memory access: a clean entry for this
+         * page in the victim TLB would be promoted and reused before a
+         * target TLB fill.  Promote it now so that the caller validates the
+         * translation that the subsequent access will actually consume.
+         */
+        if (!victim_tlb_hit(cpu, mmu_idx, index, access_type,
+                            addr & TARGET_PAGE_MASK)) {
+            *pfull = NULL;
+            return false;
+        }
+        *from_victim = true;
+    }
+
+    *pfull = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
+    return true;
 }
 
 /*

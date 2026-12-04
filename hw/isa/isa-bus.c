@@ -74,6 +74,23 @@ ISABus *isa_bus_new(DeviceState *dev, MemoryRegion* address_space,
     return isabus;
 }
 
+ISABus *isa_bus_new_non_default(DeviceState *owner,
+                                MemoryRegion *address_space,
+                                MemoryRegion *address_space_io)
+{
+    ISABus *bus;
+
+    assert(owner);
+    assert(address_space);
+    assert(address_space_io);
+
+    bus = ISA_BUS(qbus_new(TYPE_ISA_BUS, owner, NULL));
+    bus->address_space = address_space;
+    bus->address_space_io = address_space_io;
+
+    return bus;
+}
+
 void isa_bus_register_input_irqs(ISABus *bus, qemu_irq *irqs_in)
 {
     bus->irqs_in = irqs_in;

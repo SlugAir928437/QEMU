@@ -36,6 +36,23 @@ pci_ss.add(when: 'CONFIG_VERSATILE_PCI', if_true: files('versatile.c'))
 specific_ss.add(when: 'CONFIG_ASTRO', if_true: files('astro.c'))
 pci_ss.add(when: 'CONFIG_DINO', if_true: files('dino.c'))
 
+# HP system bus adapters
+system_ss.add(when: 'CONFIG_HP_LBA_CONFIG',
+              if_true: files('hp-lba-config.c'))
+system_ss.add(when: 'CONFIG_HP_IO_SAPIC',
+              if_true: files('hp-io-sapic.c'))
+system_ss.add(when: 'CONFIG_HP_SBA_IOMMU',
+              if_true: files('hp-sba-iommu.c'))
+system_ss.add(when: 'CONFIG_HP_SBA_ROUTING',
+              if_true: files('hp-sba-routing.c'))
+system_ss.add(when: 'CONFIG_HP_ZX1_IOMMU',
+              if_true: files('hp-zx1-iommu.c'))
+system_ss.add(when: 'CONFIG_HP_ZX1_MIO',
+              if_true: files('hp-zx1-mio-regs.c', 'hp-zx2-mio-regs.c',
+                             'hp-zx1-mio.c'))
+system_ss.add(when: 'CONFIG_HP_ZX1_IOA',
+              if_true: files('hp-zx1-ioa-regs.c', 'hp-zx1-ioa.c'))
+
 system_ss.add_all(when: 'CONFIG_PCI', if_true: pci_ss)
 
 specific_ss.add(when: 'CONFIG_PCI_POWERNV', if_true: files(

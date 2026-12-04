@@ -21,6 +21,12 @@ config USB_OHCI_PCI
     depends on PCI
     select USB_OHCI
 
+config USB_NEC_PCI
+    bool
+    depends on PCI
+    select USB_OHCI_PCI
+    select USB_EHCI_PCI
+
 config USB_EHCI
     bool
     select USB

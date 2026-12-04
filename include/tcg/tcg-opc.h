@@ -126,6 +126,7 @@ DEF(qemu_st2, 0, 3, 1, TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_INT
 /* Host vector support.  */
 
 DEF(mov_vec, 1, 1, 0, TCG_OPF_VECTOR | TCG_OPF_NOT_PRESENT)
+DEF(mov_vec_i64, 1, 1, 0, TCG_OPF_VECTOR)
 
 DEF(dup_vec, 1, 1, 0, TCG_OPF_VECTOR)
 
