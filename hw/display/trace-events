@@ -226,3 +226,6 @@ apple_gfx_iosfc_unmap_memory(void *a, void *b, void *c, void *d, void *e, void *
 apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p from memory region %p"
 apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
 
+
+# ati_3d.c
+ati_cp_packet3_unknown(unsigned int opcode, unsigned int count, uint32_t word0, uint32_t word1, uint32_t word2, uint32_t word3) "opcode=0x%x count=%u first=0x%08"PRIx32",0x%08"PRIx32",0x%08"PRIx32",0x%08"PRIx32
