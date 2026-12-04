@@ -400,3 +400,12 @@ isp12160_iocb_request(void *dev, uint16_t consumer, uint16_t producer, uint8_t t
 isp12160_iocb_command(void *dev, uint32_t handle, uint8_t channel, uint8_t target, uint8_t lun, uint8_t opcode, uint16_t control, uint16_t segments, uint64_t transfer) "dev %p handle 0x%08x channel %u target %u lun %u opcode 0x%02x control 0x%04x segments %u transfer %" PRIu64
 isp12160_iocb_rejected(void *dev, uint32_t handle, const char *reason) "dev %p handle 0x%08x reason %s"
 isp12160_iocb_status(void *dev, uint32_t handle, uint16_t completion, uint16_t state, uint32_t residual) "dev %p handle 0x%08x completion 0x%04x state 0x%04x residual %u"
+# mptsas.c fusion additions
+mptsas_process_fw_upload(void *dev, uint8_t type, uint32_t offset, uint32_t length, uint64_t address, uint16_t status) "dev %p image %u offset 0x%x length 0x%x address 0x%" PRIx64 " status 0x%04x"
+mptsas_process_toolbox(void *dev, uint8_t tool, uint32_t flags, uint16_t status) "dev %p tool %u flags 0x%x status 0x%04x"
+mptsas_process_sas_control(void *dev, uint8_t operation, uint16_t status) "dev %p operation 0x%02x status 0x%04x"
+mptsas_process_fw_download(void *dev, uint8_t type, uint32_t length, uint64_t address, uint16_t status) "dev %p image %u length 0x%x address 0x%" PRIx64 " status 0x%04x"
+mptsas_process_scsi_io_request(void *dev, int bus, int target, int lun, uint64_t len, uint8_t opcode, uint32_t control, uint64_t lun_address) "dev %p dev %d:%d:%d length %"PRIu64" opcode 0x%02x control 0x%x lun_address 0x%016"PRIx64
+mptsas_scsi_request_error(void *dev, uint32_t ctx, uint16_t status) "dev %p context 0x%08x status 0x%04x"
+mptsas_config_request(void *dev, uint32_t ctx, uint8_t action, uint8_t type, uint8_t number, uint32_t address, uint32_t flags_length, uint64_t buffer) "dev %p context 0x%08x action 0x%02x type 0x%02x number %u address 0x%08x sge 0x%08x buffer 0x%" PRIx64
+mptsas_config_reply(void *dev, uint32_t ctx, uint16_t status, uint8_t type, uint8_t number, uint8_t length, uint16_t ext_length, uint8_t ext_type) "dev %p context 0x%08x status 0x%04x type 0x%02x number %u length %u ext_length %u ext_type 0x%02x"
