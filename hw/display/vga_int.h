@@ -28,6 +28,7 @@
 #include "ui/console.h"
 #include "system/ioport.h"
 #include "system/memory.h"
+#include "exec/target_page.h"
 
 #include "hw/display/bochs-vbe.h"
 #include "hw/acpi/acpi_aml_interface.h"
@@ -99,6 +100,18 @@ typedef struct VGACommonState {
     uint8_t palette[768];
     int32_t bank_offset;
     int (*get_bpp)(struct VGACommonState *s);
+    /* Optional packed scanout address translation, used while drawing. */
+    uint64_t (*scanout_map)(struct VGACommonState *s, uint32_t address,
+                            uint32_t *length);
+    void (*scanout_prepare)(struct VGACommonState *s);
+    bool last_scanout_mapped;
+    uint32_t scanout_address;
+    uint32_t scanout_length;
+    const uint8_t *scanout_data;
+    uint32_t cursor_dirty_offset;
+    uint32_t cursor_dirty_size;
+    bool cursor_dirty_valid;
+    bool cursor_image_dirty;
     void (*get_params)(struct VGACommonState *s, VGADisplayParams *params);
     void (*get_resolution)(struct VGACommonState *s,
                         int *pwidth,
@@ -111,6 +124,10 @@ typedef struct VGACommonState {
     uint32_t vbe_start_addr;
     uint32_t vbe_line_offset;
     uint32_t vbe_bank_mask;
+    /* A VGA sequencer reset leaves firmware-only VBE mode on real hardware. */
+    bool vbe_legacy_mode_switch;
+    /* Native display controllers may use VBE without changing VGA registers. */
+    bool vbe_keep_legacy_regs;
     /* display refresh support */
     QemuConsole *con;
     uint32_t font_offsets[2];
