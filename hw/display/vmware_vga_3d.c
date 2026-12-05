@@ -2740,7 +2740,8 @@ static void vmsvga3d_renderer_realize(struct vmsvga_state_s *s)
 
     s->dxvk = vmsvga3d_dxvk_create(
         s->active_valid ? s->active_width : 0,
-        s->active_valid ? s->active_height : 0, s->debug, &local_err);
+        s->active_valid ? s->active_height : 0, s->dxvk_version, s->debug,
+        &local_err);
 
     if (vmsvga3d_dxvk_ready(s->dxvk)) {
         vmsvga3d_renderer_surface_renderer_set(s, s->dxvk, false);
@@ -2774,7 +2775,7 @@ static void vmsvga3d_renderer_realize(struct vmsvga_state_s *s)
                     "enabled:\n");
             diagnostic_dxvk = vmsvga3d_dxvk_create(
                 s->active_valid ? s->active_width : 0,
-                s->active_valid ? s->active_height : 0, true,
+                s->active_valid ? s->active_height : 0, s->dxvk_version, true,
                 &diagnostic_err);
             vmsvga3d_dxvk_destroy(diagnostic_dxvk);
             error_free(diagnostic_err);

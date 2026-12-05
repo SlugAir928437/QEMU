@@ -64,6 +64,8 @@ struct vmsvga3d_dxvk_s {
     VMSVGA3DDxvkWsi *wsi;
     void *d3d9_library;
     void *d3d11_library;
+    /* 选中的 DXVK 版本（-device vmvga,dxvk-version=...），空串表示默认构建。 */
+    char dxvk_version[32];
     void *d3d9;
     void *d3d9_device;
     void *d3d9_pristine_state;
@@ -445,6 +447,11 @@ struct vmsvga3d_dxvk_surface_s {
 /* Android 只能打包 lib*.so，打包进 APK 的是无版本号后缀的名字。 */
 #define VMSVGA3D_DXVK_D3D9_SONAME_ALT "libdxvk_d3d9.so"
 #define VMSVGA3D_DXVK_D3D11_SONAME_ALT "libdxvk_d3d11.so"
+/* 多版本：带版本后缀的库名，如 libdxvk_d3d9_1103.so。 */
+#define VMSVGA3D_DXVK_D3D9_SONAME_BASE "libdxvk_d3d9"
+#define VMSVGA3D_DXVK_D3D11_SONAME_BASE "libdxvk_d3d11"
+#define VMSVGA3D_DXVK_VERSION_SONAME_MAX 64
+
 #define VMSVGA3D_DXVK_WSI_ENV "DXVK_WSI_DRIVER"
 #define VMSVGA3D_DXVK_WSI_VALUE "SDL2"
 #define VMSVGA3D_DXVK_CONFIG_FILE_ENV "DXVK_CONFIG_FILE"
@@ -789,6 +796,48 @@ struct vmsvga3d_dxvk_surface_s {
 #define VMSVGA3D_DXVK_D3D11_DSV_DIMENSION_TEXTURE2DARRAY 4u
 #define VMSVGA3D_DXVK_D3D11_DSV_DIMENSION_TEXTURE2DMS 5u
 #define VMSVGA3D_DXVK_D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY 6u
+
+/*
+ * -device vmvga,dxvk-version=1.10.3 用来在同一份 APK 里挑一个 DXVK 构建。
+ * 文件名只保留版本号里的数字（"1.10.3" -> libdxvk_d3d9_1103.so），和
+ * jni/Makefile 的 DXVK_VERSIONS 规则一致；空串或 "auto" 表示默认构建。
+ */
+static bool vmsvga3d_dxvk_version_soname(const char *version,
+                                         const char *base,
+                                         char *buffer, size_t size)
+{
+    size_t base_len, len;
+    const char *p;
+
+    if (version == NULL || *version == '\0' ||
+        g_ascii_strcasecmp(version, "auto") == 0) {
+        return false;
+    }
+
+    base_len = strlen(base);
+    len = (size_t)snprintf(buffer, size, "%s_", base);
+    if (len != base_len + 1 || len >= size) {
+        return false;
+    }
+
+    for (p = version; *p != '\0'; p++) {
+        if (*p == '.' || *p == '-' || *p == '_') {
+            continue;
+        }
+        if (!g_ascii_isdigit(*p) || len + 1 >= size) {
+            return false;
+        }
+        buffer[len++] = *p;
+    }
+
+    /* 版本串里至少得有一个数字，且 ".so" 要放得下。 */
+    if (len == base_len + 1 || len + sizeof(".so") > size) {
+        return false;
+    }
+
+    memcpy(buffer + len, ".so", sizeof(".so"));
+    return true;
+}
 
 static GMutex vmsvga3d_dxvk_init_lock;
 
@@ -1815,6 +1864,7 @@ static bool vmsvga3d_dxvk_create_d3d11(VMSVGA3DDxvk *dxvk, Error **errp)
 {
     VMSVGA3DDxvkD3D11CreateDevice create_device = NULL;
     const uint32_t feature_levels[] = { VMSVGA3D_DXVK_D3D_FEATURE_LEVEL_11_0 };
+    char version_soname[VMSVGA3D_DXVK_VERSION_SONAME_MAX];
     void *entry;
     uint32_t feature_level = 0;
     int32_t result;
@@ -1823,8 +1873,18 @@ static bool vmsvga3d_dxvk_create_d3d11(VMSVGA3DDxvk *dxvk, Error **errp)
         return false;
     }
 
-    dxvk->d3d11_library =
-        dlopen(VMSVGA3D_DXVK_D3D11_SONAME, RTLD_NOW | RTLD_LOCAL);
+    /* 与 D3D9 同版本：优先用带后缀的 d3d11，再退回默认构建。 */
+    dxvk->d3d11_library = NULL;
+    if (vmsvga3d_dxvk_version_soname(dxvk->dxvk_version,
+                                     VMSVGA3D_DXVK_D3D11_SONAME_BASE,
+                                     version_soname, sizeof(version_soname))) {
+        dxvk->d3d11_library = dlopen(version_soname, RTLD_NOW | RTLD_LOCAL);
+    }
+
+    if (dxvk->d3d11_library == NULL) {
+        dxvk->d3d11_library =
+            dlopen(VMSVGA3D_DXVK_D3D11_SONAME, RTLD_NOW | RTLD_LOCAL);
+    }
 
     if (dxvk->d3d11_library == NULL) {
         dxvk->d3d11_library =
@@ -2466,12 +2526,14 @@ static bool vmsvga3d_dxvk_create_device(VMSVGA3DDxvk *dxvk,
 #endif
 
 static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
-                                               bool debug, Error **errp)
+                                               const char *version, bool debug,
+                                               Error **errp)
 {
 #if defined(CONFIG_LINUX) && defined(__ELF__)
     VMSVGA3DDxvkDirect3DCreate9 direct3d_create9 = NULL;
     VMSVGA3DDxvk *dxvk;
     void *create9_entry;
+    char version_soname[VMSVGA3D_DXVK_VERSION_SONAME_MAX];
     char *saved_config_file = NULL;
     char *saved_log_level = NULL;
     bool config_environment_set = false;
@@ -2487,6 +2549,10 @@ static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
     if (dxvk == NULL) {
         error_setg(errp, "failed to allocate DXVK renderer state");
         return NULL;
+    }
+
+    if (version != NULL && g_ascii_strcasecmp(version, "auto") != 0) {
+        g_strlcpy(dxvk->dxvk_version, version, sizeof(dxvk->dxvk_version));
     }
 
     if (!vmsvga3d_dxvk_validate_environment(errp)) {
@@ -2524,7 +2590,28 @@ static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
         goto fail;
     }
 
-    dxvk->d3d9_library = dlopen(VMSVGA3D_DXVK_D3D9_SONAME, RTLD_NOW | RTLD_LOCAL);
+    /*
+     * 多版本：先按 -device vmvga,dxvk-version=... 找带后缀的库，找不到再退回
+     * 默认构建。APK 里没有那个版本时不该让整个虚拟机起不来，所以这里只提示。
+     */
+    dxvk->d3d9_library = NULL;
+    if (vmsvga3d_dxvk_version_soname(dxvk->dxvk_version,
+                                     VMSVGA3D_DXVK_D3D9_SONAME_BASE,
+                                     version_soname, sizeof(version_soname))) {
+        dxvk->d3d9_library = dlopen(version_soname, RTLD_NOW | RTLD_LOCAL);
+        if (dxvk->d3d9_library == NULL && debug) {
+            fprintf(stderr,
+                    "VMVGA: DXVK %s is not packaged (%s), falling back "
+                    "to the default build\n",
+                    dxvk->dxvk_version, dlerror());
+        }
+    }
+
+    if (dxvk->d3d9_library == NULL) {
+        dxvk->d3d9_library =
+            dlopen(VMSVGA3D_DXVK_D3D9_SONAME, RTLD_NOW | RTLD_LOCAL);
+    }
+
     if (dxvk->d3d9_library == NULL) {
         dxvk->d3d9_library =
             dlopen(VMSVGA3D_DXVK_D3D9_SONAME_ALT, RTLD_NOW | RTLD_LOCAL);
@@ -2604,6 +2691,7 @@ fail_unlocked:
 #else
     (void)width;
     (void)height;
+    (void)version;
     error_setg(errp, "DXVK D3D9/D3D11 runtime is only available on Linux ELF hosts");
     return NULL;
 #endif
@@ -2615,7 +2703,8 @@ fail_unlocked:
  * 驱动侧的东西已经不可信，重试只会再崩一次或者死锁。
  */
 VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
-                                    bool debug, Error **errp)
+                                    const char *version, bool debug,
+                                    Error **errp)
 {
 #if defined(CONFIG_LINUX) && defined(__ELF__)
     if (vmsvga3d_dxvk_faulted) {
@@ -2630,7 +2719,7 @@ VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
 
     if (sigsetjmp(vmsvga3d_dxvk_guard_jmp, 1) == 0) {
         VMSVGA3DDxvk *dxvk =
-            vmsvga3d_dxvk_create_impl(width, height, debug, errp);
+            vmsvga3d_dxvk_create_impl(width, height, version, debug, errp);
 
         vmsvga3d_dxvk_guard_disarm();
         return dxvk;
@@ -2660,7 +2749,7 @@ VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
 
     return NULL;
 #else
-    return vmsvga3d_dxvk_create_impl(width, height, debug, errp);
+    return vmsvga3d_dxvk_create_impl(width, height, version, debug, errp);
 #endif
 }
 

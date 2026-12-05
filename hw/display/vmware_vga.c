@@ -594,6 +594,8 @@ struct vmsvga_state_s {
     bool debug;
     bool enable_3d;
     char *vgpu;
+    /* -device vmvga,dxvk-version=<版本>，见 hw/display/vmware_vga_dxvk.c */
+    char *dxvk_version;
     enum vmsvga_vgpu_generation_e vgpu_generation;
     /* Guest-visible renderer capabilities are latched during realization. */
     bool svga3d_capable;
@@ -11871,6 +11873,8 @@ static VMVGA_PROPERTY_QUALIFIER Property vga_vmware_properties[] = {
                        chip.debug, false),
       DEFINE_PROP_BOOL("3d", struct pci_vmsvga_state_s,
                        chip.enable_3d, true),
+      DEFINE_PROP_STRING("dxvk-version", struct pci_vmsvga_state_s,
+                         chip.dxvk_version),
       DEFINE_PROP_STRING("vgpu", struct pci_vmsvga_state_s, chip.vgpu),
       VMVGA_PROPERTY_END
 };

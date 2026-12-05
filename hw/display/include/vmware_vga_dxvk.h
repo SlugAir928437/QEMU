@@ -103,8 +103,13 @@ typedef struct vmsvga3d_dxvk_d3d11_index_binding_s {
     uint32_t offset;
 } VMSVGA3DDxvkD3D11IndexBinding;
 
+/*
+ * version 来自 -device vmvga,dxvk-version=...：非空且不是 "auto" 时优先加载
+ * 带版本后缀的库（libdxvk_d3d9_1103.so），没有再退回默认构建。
+ */
 VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
-                                    bool debug, Error **errp);
+                                    const char *version, bool debug,
+                                    Error **errp);
 /* True once a DXVK initialization attempt died on a fatal signal. */
 bool vmsvga3d_dxvk_init_faulted(void);
 /* Drop guest-owned backend objects while keeping the renderer devices alive. */
