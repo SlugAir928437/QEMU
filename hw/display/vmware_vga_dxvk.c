@@ -435,6 +435,10 @@ struct vmsvga3d_dxvk_surface_s {
 #if defined(CONFIG_LINUX) && defined(__ELF__)
 
 #include <dlfcn.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/syscall.h>
 
 #define VMSVGA3D_DXVK_D3D9_SONAME "libdxvk_d3d9.so.0"
 #define VMSVGA3D_DXVK_D3D11_SONAME "libdxvk_d3d11.so.0"
@@ -787,6 +791,170 @@ struct vmsvga3d_dxvk_surface_s {
 #define VMSVGA3D_DXVK_D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY 6u
 
 static GMutex vmsvga3d_dxvk_init_lock;
+
+/*
+ * DXVK 只是"可选加速"：它在 dlopen 进来的第三方库里跑一整套 Vulkan 初始化，
+ * 任何一步踩到驱动的坑都会以 SIGSEGV/SIGBUS/SIGABRT 结束，直接带走整个 QEMU
+ * 进程（用户看到的就是从 App 启动虚拟机时闪退，serial.log 里只剩一条
+ * tombstone）。这一步没法靠参数探测预判（见 vmsvga3d_dxvk_vulkan_probe()），
+ * 所以在初始化窗口内临时接管致命信号：一旦触发就 longjmp 回来，把 DXVK 钉成
+ * 不可用，让 vmvga 退回 2D，虚拟机照常起来。
+ *
+ * 约束：
+ *   - 信号处理器里只写 sig_atomic_t 和 siglongjmp，其余一律不调；
+ *   - 不是本线程、或不在初始化窗口内的信号，原样还给上一个处理器，
+ *     Limbo 的 LIMBO-CRASH backtrace 与 tombstone 生成不受影响；
+ *   - 跳回来之后要补上初始化锁，否则下一次尝试会死等。
+ */
+static const int vmsvga3d_dxvk_guard_signals[] = {
+    SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT,
+};
+
+static struct sigaction
+    vmsvga3d_dxvk_guard_saved[G_N_ELEMENTS(vmsvga3d_dxvk_guard_signals)];
+static unsigned int vmsvga3d_dxvk_guard_installed;
+static sigjmp_buf vmsvga3d_dxvk_guard_jmp;
+static volatile sig_atomic_t vmsvga3d_dxvk_guard_state;
+static volatile sig_atomic_t vmsvga3d_dxvk_guard_tid;
+static volatile sig_atomic_t vmsvga3d_dxvk_guard_signo;
+static volatile sig_atomic_t vmsvga3d_dxvk_init_lock_held;
+static volatile sig_atomic_t vmsvga3d_dxvk_faulted;
+static uintptr_t vmsvga3d_dxvk_guard_pc;
+static uintptr_t vmsvga3d_dxvk_guard_fault_addr;
+
+typedef enum {
+    VMSVGA3D_DXVK_GUARD_IDLE = 0,
+    VMSVGA3D_DXVK_GUARD_ARMED,
+    VMSVGA3D_DXVK_GUARD_TRIPPED,
+} VMSVGA3DDxvkGuardState;
+
+static uintptr_t vmsvga3d_dxvk_guard_signal_pc(void *context)
+{
+#if defined(__aarch64__)
+    return (uintptr_t)((ucontext_t *)context)->uc_mcontext.pc;
+#elif defined(__x86_64__)
+    return (uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP];
+#elif defined(__i386__)
+    return (uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_EIP];
+#else
+    (void)context;
+    return 0;
+#endif
+}
+
+static const char *vmsvga3d_dxvk_guard_signal_name(int signo)
+{
+    switch (signo) {
+    case SIGSEGV:
+        return "SIGSEGV";
+    case SIGBUS:
+        return "SIGBUS";
+    case SIGILL:
+        return "SIGILL";
+    case SIGFPE:
+        return "SIGFPE";
+    case SIGABRT:
+        return "SIGABRT";
+    default:
+        return "fatal signal";
+    }
+}
+
+static void vmsvga3d_dxvk_guard_handler(int signo, siginfo_t *info,
+                                         void *context)
+{
+    unsigned int i;
+
+    if (vmsvga3d_dxvk_guard_state == VMSVGA3D_DXVK_GUARD_ARMED &&
+        (pid_t)syscall(SYS_gettid) == (pid_t)vmsvga3d_dxvk_guard_tid) {
+        vmsvga3d_dxvk_guard_signo = signo;
+        vmsvga3d_dxvk_guard_fault_addr =
+            info != NULL ? (uintptr_t)info->si_addr : 0;
+        vmsvga3d_dxvk_guard_pc = vmsvga3d_dxvk_guard_signal_pc(context);
+        vmsvga3d_dxvk_guard_state = VMSVGA3D_DXVK_GUARD_TRIPPED;
+        siglongjmp(vmsvga3d_dxvk_guard_jmp, 1);
+    }
+
+    /*
+     * 不在 DXVK 初始化窗口内（或不是发起初始化的线程）：把信号交还给原来的
+     * 处理器，保持既有的崩溃与 tombstone 行为不变。
+     */
+    for (i = 0; i < vmsvga3d_dxvk_guard_installed; i++) {
+        if (vmsvga3d_dxvk_guard_signals[i] == signo) {
+            sigaction(signo, &vmsvga3d_dxvk_guard_saved[i], NULL);
+            break;
+        }
+    }
+
+    raise(signo);
+}
+
+static bool vmsvga3d_dxvk_guard_arm(Error **errp)
+{
+    struct sigaction action;
+    unsigned int i;
+
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = vmsvga3d_dxvk_guard_handler;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    for (i = 0; i < G_N_ELEMENTS(vmsvga3d_dxvk_guard_signals); i++) {
+        sigaddset(&action.sa_mask, vmsvga3d_dxvk_guard_signals[i]);
+    }
+
+    vmsvga3d_dxvk_guard_installed = 0;
+    for (i = 0; i < G_N_ELEMENTS(vmsvga3d_dxvk_guard_signals); i++) {
+        if (sigaction(vmsvga3d_dxvk_guard_signals[i], &action,
+                      &vmsvga3d_dxvk_guard_saved[i]) != 0) {
+            error_setg_errno(errp, errno,
+                             "failed to guard against %s during DXVK "
+                             "initialization", vmsvga3d_dxvk_guard_signal_name(
+                                 vmsvga3d_dxvk_guard_signals[i]));
+            while (vmsvga3d_dxvk_guard_installed > 0) {
+                vmsvga3d_dxvk_guard_installed--;
+                sigaction(vmsvga3d_dxvk_guard_signals[
+                              vmsvga3d_dxvk_guard_installed],
+                          &vmsvga3d_dxvk_guard_saved[
+                              vmsvga3d_dxvk_guard_installed], NULL);
+            }
+            return false;
+        }
+        vmsvga3d_dxvk_guard_installed++;
+    }
+
+    vmsvga3d_dxvk_guard_signo = 0;
+    vmsvga3d_dxvk_guard_pc = 0;
+    vmsvga3d_dxvk_guard_fault_addr = 0;
+    vmsvga3d_dxvk_guard_tid = (sig_atomic_t)syscall(SYS_gettid);
+    vmsvga3d_dxvk_guard_state = VMSVGA3D_DXVK_GUARD_ARMED;
+
+    return true;
+}
+
+static void vmsvga3d_dxvk_guard_disarm(void)
+{
+    unsigned int i;
+
+    vmsvga3d_dxvk_guard_state = VMSVGA3D_DXVK_GUARD_IDLE;
+
+    for (i = 0; i < vmsvga3d_dxvk_guard_installed; i++) {
+        sigaction(vmsvga3d_dxvk_guard_signals[i],
+                  &vmsvga3d_dxvk_guard_saved[i], NULL);
+    }
+
+    vmsvga3d_dxvk_guard_installed = 0;
+}
+
+/* DXVK 初始化是在持有 init_lock 时崩的，跳回来后必须把锁还回去。 */
+static void vmsvga3d_dxvk_guard_recover_lock(void)
+{
+    if (!vmsvga3d_dxvk_init_lock_held) {
+        return;
+    }
+
+    vmsvga3d_dxvk_init_lock_held = 0;
+    g_mutex_unlock(&vmsvga3d_dxvk_init_lock);
+}
 
 /*
  * DXVK Native exposes the D3D9 COM ABI with the host C calling convention.
@@ -2297,8 +2465,8 @@ static bool vmsvga3d_dxvk_create_device(VMSVGA3DDxvk *dxvk,
 
 #endif
 
-VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
-                                    bool debug, Error **errp)
+static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
+                                               bool debug, Error **errp)
 {
 #if defined(CONFIG_LINUX) && defined(__ELF__)
     VMSVGA3DDxvkDirect3DCreate9 direct3d_create9 = NULL;
@@ -2331,6 +2499,7 @@ VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
 
     /* DXVK initialization reads process-global environment variables. */
     g_mutex_lock(&vmsvga3d_dxvk_init_lock);
+    vmsvga3d_dxvk_init_lock_held = 1;
     if (!vmsvga3d_dxvk_set_log_environment(debug, &saved_log_level,
                                             &restore_log_environment, errp)) {
         goto fail;
@@ -2411,6 +2580,7 @@ VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
 
     vmsvga3d_dxvk_restore_log_environment(saved_log_level,
                                            restore_log_environment);
+    vmsvga3d_dxvk_init_lock_held = 0;
     g_mutex_unlock(&vmsvga3d_dxvk_init_lock);
     return dxvk;
 
@@ -2426,6 +2596,7 @@ fail:
     vmsvga3d_dxvk_restore_log_environment(saved_log_level,
                                            restore_log_environment);
 
+    vmsvga3d_dxvk_init_lock_held = 0;
     g_mutex_unlock(&vmsvga3d_dxvk_init_lock);
 fail_unlocked:
     vmsvga3d_dxvk_destroy(dxvk);
@@ -2435,6 +2606,70 @@ fail_unlocked:
     (void)height;
     error_setg(errp, "DXVK D3D9/D3D11 runtime is only available on Linux ELF hosts");
     return NULL;
+#endif
+}
+
+/*
+ * 每次尝试都套一层信号围栏：DXVK 在初始化里崩掉时，整个虚拟机只是没有 3D，
+ * 而不是陪着 QEMU 一起死。崩过一次就不再试——DXVK 的进程级全局状态和
+ * 驱动侧的东西已经不可信，重试只会再崩一次或者死锁。
+ */
+VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
+                                    bool debug, Error **errp)
+{
+#if defined(CONFIG_LINUX) && defined(__ELF__)
+    if (vmsvga3d_dxvk_faulted) {
+        error_setg(errp, "DXVK is disabled for this process after an earlier "
+                         "fatal fault during initialization");
+        return NULL;
+    }
+
+    if (!vmsvga3d_dxvk_guard_arm(errp)) {
+        return NULL;
+    }
+
+    if (sigsetjmp(vmsvga3d_dxvk_guard_jmp, 1) == 0) {
+        VMSVGA3DDxvk *dxvk =
+            vmsvga3d_dxvk_create_impl(width, height, debug, errp);
+
+        vmsvga3d_dxvk_guard_disarm();
+        return dxvk;
+    }
+
+    /* 触发围栏：DXVK 在初始化窗口内收到了致命信号。 */
+    vmsvga3d_dxvk_guard_disarm();
+    vmsvga3d_dxvk_faulted = 1;
+    vmsvga3d_dxvk_guard_recover_lock();
+
+    if (errp != NULL) {
+        error_free(*errp);
+        *errp = NULL;
+    }
+
+    fprintf(stderr,
+            "VMVGA: DXVK initialization crashed (%s, pc 0x%016" PRIxPTR
+            ", fault addr 0x%016" PRIxPTR "); 3D acceleration is disabled "
+            "for the rest of this process\n",
+            vmsvga3d_dxvk_guard_signal_name(vmsvga3d_dxvk_guard_signo),
+            vmsvga3d_dxvk_guard_pc, vmsvga3d_dxvk_guard_fault_addr);
+
+    error_setg(errp, "DXVK initialization crashed (%s at pc 0x%016" PRIxPTR
+                     "); 3D acceleration is disabled for this process",
+               vmsvga3d_dxvk_guard_signal_name(vmsvga3d_dxvk_guard_signo),
+               vmsvga3d_dxvk_guard_pc);
+
+    return NULL;
+#else
+    return vmsvga3d_dxvk_create_impl(width, height, debug, errp);
+#endif
+}
+
+bool vmsvga3d_dxvk_init_faulted(void)
+{
+#if defined(CONFIG_LINUX) && defined(__ELF__)
+    return vmsvga3d_dxvk_faulted != 0;
+#else
+    return false;
 #endif
 }
 

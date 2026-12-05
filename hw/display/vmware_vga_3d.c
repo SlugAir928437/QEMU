@@ -2759,7 +2759,16 @@ static void vmsvga3d_renderer_realize(struct vmsvga_state_s *s)
                 local_err != NULL ? error_get_pretty(local_err) :
                                     "unknown error");
 
-        if (!s->debug) {
+        if (vmsvga3d_dxvk_init_faulted()) {
+            /*
+             * DXVK 已经在这台机器的驱动上崩过一次，进程级状态不可信，
+             * 再试一次只会换个地方再崩或者死等，直接用 2D。
+             */
+            fprintf(stderr,
+                    "VMVGA: DXVK faulted during initialization; keeping the "
+                    "2D SVGA path. Use a debug=on build (or DXVK_LOG_LEVEL=info) "
+                    "to capture the DXVK log leading up to the fault.\n");
+        } else if (!s->debug) {
             fprintf(stderr,
                     "VMVGA: retrying DXVK initialization with diagnostics "
                     "enabled:\n");

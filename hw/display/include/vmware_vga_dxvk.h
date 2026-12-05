@@ -105,6 +105,8 @@ typedef struct vmsvga3d_dxvk_d3d11_index_binding_s {
 
 VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
                                     bool debug, Error **errp);
+/* True once a DXVK initialization attempt died on a fatal signal. */
+bool vmsvga3d_dxvk_init_faulted(void);
 /* Drop guest-owned backend objects while keeping the renderer devices alive. */
 void vmsvga3d_dxvk_reset_guest_objects(VMSVGA3DDxvk *dxvk,
                                         bool reset_d3d11_state);
