@@ -61,7 +61,9 @@ struct vmsvga3d_dxvk_wsi_s {
 #include "qemu/memfd.h"
 
 #define VMSVGA3D_DXVK_SDL_SONAME "libSDL2-2.0.so.0"
+/* Android 只提供 libvulkan.so（无 .so.1 版本号后缀）。 */
 #define VMSVGA3D_DXVK_VULKAN_SONAME "libvulkan.so.1"
+#define VMSVGA3D_DXVK_VULKAN_SONAME_ALT "libvulkan.so"
 #define VMSVGA3D_DXVK_VK_KHR_SURFACE "VK_KHR_surface"
 #define VMSVGA3D_DXVK_VK_EXT_HEADLESS_SURFACE "VK_EXT_headless_surface"
 #define VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT \
@@ -376,6 +378,10 @@ static int vmsvga3d_dxvk_sdl_vulkan_load_library(const char *path)
     if (vmsvga3d_dxvk_wsi_vulkan == NULL) {
         vmsvga3d_dxvk_wsi_vulkan =
             dlopen(VMSVGA3D_DXVK_VULKAN_SONAME, RTLD_NOW | RTLD_LOCAL);
+        if (vmsvga3d_dxvk_wsi_vulkan == NULL) {
+            vmsvga3d_dxvk_wsi_vulkan =
+                dlopen(VMSVGA3D_DXVK_VULKAN_SONAME_ALT, RTLD_NOW | RTLD_LOCAL);
+        }
         if (vmsvga3d_dxvk_wsi_vulkan == NULL) {
             g_mutex_unlock(&vmsvga3d_dxvk_wsi_lock);
             vmsvga3d_dxvk_wsi_set_error("failed to load the Vulkan loader");

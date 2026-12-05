@@ -445,7 +445,9 @@ struct vmsvga3d_dxvk_surface_s {
 #define VMSVGA3D_DXVK_LOG_LEVEL_ENV "DXVK_LOG_LEVEL"
 #define VMSVGA3D_DXVK_LOG_LEVEL_QUIET "none"
 
+/* Android 只提供 libvulkan.so（无 .so.1 版本号后缀），按顺序尝试两个名字。 */
 #define VMSVGA3D_DXVK_VULKAN_SONAME "libvulkan.so.1"
+#define VMSVGA3D_DXVK_VULKAN_SONAME_ALT "libvulkan.so"
 #define VMSVGA3D_DXVK_VULKAN_API_1_3 ((1u << 22) | (3u << 12))
 #define VMSVGA3D_DXVK_VK_SUCCESS 0
 #define VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_APPLICATION_INFO 0u
@@ -1873,7 +1875,12 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
     vulkan = dlopen(VMSVGA3D_DXVK_VULKAN_SONAME, RTLD_NOW | RTLD_LOCAL);
 
     if (vulkan == NULL) {
-        error_setg(errp, "failed to load %s: %s", VMSVGA3D_DXVK_VULKAN_SONAME,
+        vulkan = dlopen(VMSVGA3D_DXVK_VULKAN_SONAME_ALT, RTLD_NOW | RTLD_LOCAL);
+    }
+
+    if (vulkan == NULL) {
+        error_setg(errp, "failed to load %s or %s: %s",
+                   VMSVGA3D_DXVK_VULKAN_SONAME, VMSVGA3D_DXVK_VULKAN_SONAME_ALT,
                    dlerror());
         return false;
     }

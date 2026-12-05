@@ -1171,7 +1171,12 @@ static void sdl_mouse_define(DisplayChangeListener *dcl,
     guest_sprite = SDL_CreateColorCursor(guest_sprite_surface,
                                          c->hot_x, c->hot_y);
     if (!guest_sprite) {
-        fprintf(stderr, "Failed to make color cursor from %p\n", c);
+        /* 某些后端（如 Android）根本不支持彩色光标，只提示一次避免刷屏。 */
+        static bool color_cursor_warned;
+        if (!color_cursor_warned) {
+            color_cursor_warned = true;
+            fprintf(stderr, "Failed to make color cursor from %p\n", c);
+        }
         return;
     }
     if (guest_cursor &&
