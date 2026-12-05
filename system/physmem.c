@@ -3852,6 +3852,7 @@ void *address_space_map(AddressSpace *as,
     hwaddr l, xlat;
     MemoryRegion *mr;
     FlatView *fv;
+    void *ptr;
 
     trace_address_space_map(as, addr, len, is_write, *(uint32_t *) &attrs);
 
