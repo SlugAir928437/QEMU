@@ -465,6 +465,12 @@ struct vmsvga3d_dxvk_surface_s {
 /* Android 只提供 libvulkan.so（无 .so.1 版本号后缀），按顺序尝试两个名字。 */
 #define VMSVGA3D_DXVK_VULKAN_SONAME "libvulkan.so.1"
 #define VMSVGA3D_DXVK_VULKAN_SONAME_ALT "libvulkan.so"
+/*
+ * 允许换成自带实现（例如 Turnip + 自带 loader，或直接指向 ICD 的 shim）。
+ * 系统 loader 在 Android 上不接受 VK_ICD_FILENAMES，只有把加载路径本身换掉，
+ * 才可能让 DXVK 看到设备厂商驱动以外的 Vulkan 实现。绝对路径优先。
+ */
+#define VMSVGA3D_DXVK_VULKAN_LIBRARY_ENV "LIMBO_VULKAN_LIBRARY"
 #define VMSVGA3D_DXVK_VULKAN_API_1_3 ((1u << 22) | (3u << 12))
 #define VMSVGA3D_DXVK_VK_SUCCESS 0
 #define VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_APPLICATION_INFO 0u
@@ -472,6 +478,12 @@ struct vmsvga3d_dxvk_surface_s {
 #define VMSVGA3D_DXVK_VK_KHR_SURFACE "VK_KHR_surface"
 #define VMSVGA3D_DXVK_VK_EXT_HEADLESS_SURFACE "VK_EXT_headless_surface"
 #define VMSVGA3D_DXVK_VK_KHR_MAINTENANCE5 "VK_KHR_maintenance5"
+#define VMSVGA3D_DXVK_VK_KHR_PIPELINE_LIBRARY "VK_KHR_pipeline_library"
+/*
+ * VK_EXT_robustness2 不是 DXVK 2.7.1 的硬性要求：D3D9 只在它可用时减少
+ * 常量拷贝量（src/d3d9/d3d9_device.cpp）。要求里写它会把本来能跑的设备挡掉，
+ * 所以只在能力清单里报告，不参与判定。
+ */
 #define VMSVGA3D_DXVK_VK_EXT_ROBUSTNESS2 "VK_EXT_robustness2"
 #define VMSVGA3D_DXVK_VK_MAX_EXTENSION_NAME_SIZE 256u
 #define VMSVGA3D_DXVK_VK_PROPERTIES_BUFFER_SIZE 4096u
@@ -2064,12 +2076,97 @@ static bool vmsvga3d_dxvk_device_has_required_extensions(
                              properties, count,
                              VMSVGA3D_DXVK_VK_KHR_MAINTENANCE5) &&
                          vmsvga3d_dxvk_has_extension(
-                             properties, count, VMSVGA3D_DXVK_VK_EXT_ROBUSTNESS2);
+                             properties, count,
+                             VMSVGA3D_DXVK_VK_KHR_PIPELINE_LIBRARY);
         }
     }
 
     g_free(properties);
     return compatible;
+}
+
+/*
+ * 把 Vulkan 设备的真实能力打进日志：apiVersion、驱动版本、扩展清单。
+ * "设备到底报了什么"决定了 DXVK 能不能起，靠版本号猜不可靠，所以全量输出。
+ *
+ * TODO(3D 黑屏)：这是定位阶段加的诊断输出，问题解决后连同本函数、
+ * 调用点、VMVGA-VK-* 日志一起删掉，不要留在正式构建里。
+ */
+static void vmsvga3d_dxvk_dump_device(
+    VMSVGA3DDxvkVkEnumerateDeviceExtensionProperties enumerate,
+    VMSVGA3DDxvkVkPhysicalDevice physical_device, const uint8_t *properties)
+{
+    /* VkPhysicalDeviceProperties 的前缀部分，字段偏移与官方结构一致。 */
+    struct vmsvga3d_dxvk_vk_device_properties_prefix {
+        uint32_t api_version;
+        uint32_t driver_version;
+        uint32_t vendor_id;
+        uint32_t device_id;
+        uint32_t device_type;
+        char device_name[VMSVGA3D_DXVK_VK_MAX_EXTENSION_NAME_SIZE];
+    } prefix;
+    VMSVGA3DDxvkVkExtensionProperties *extensions = NULL;
+    uint32_t count = 0;
+    uint32_t i;
+    bool compatible;
+
+    memset(&prefix, 0, sizeof(prefix));
+    memcpy(&prefix, properties, sizeof(prefix));
+
+    fprintf(stderr,
+            "VMVGA-VK-DEVICE name=\"%s\" api=%u.%u.%u driver=%u.%u.%u "
+            "vendor=0x%04x device=0x%04x type=%u\n",
+            prefix.device_name, prefix.api_version >> 22,
+            (prefix.api_version >> 12) & 0x3ffu, prefix.api_version & 0xfffu,
+            prefix.driver_version >> 22,
+            (prefix.driver_version >> 12) & 0x3ffu,
+            prefix.driver_version & 0xfffu, prefix.vendor_id, prefix.device_id,
+            prefix.device_type);
+
+    if (enumerate(physical_device, NULL, &count, NULL) !=
+            VMSVGA3D_DXVK_VK_SUCCESS ||
+        count == 0) {
+        fprintf(stderr, "VMVGA-VK-DEVICE extensions=none\n");
+        return;
+    }
+
+    extensions = g_try_new0(VMSVGA3DDxvkVkExtensionProperties, count);
+    if (extensions == NULL) {
+        return;
+    }
+
+    if (enumerate(physical_device, NULL, &count, extensions) !=
+        VMSVGA3D_DXVK_VK_SUCCESS) {
+        g_free(extensions);
+        return;
+    }
+
+    compatible =
+        vmsvga3d_dxvk_has_extension(extensions, count,
+                                    VMSVGA3D_DXVK_VK_KHR_MAINTENANCE5) &&
+        vmsvga3d_dxvk_has_extension(extensions, count,
+                                    VMSVGA3D_DXVK_VK_KHR_PIPELINE_LIBRARY);
+
+    fprintf(stderr,
+            "VMVGA-VK-DEVICE extensions=%u maintenance5=%u pipeline-library=%u "
+            "robustness2=%u dxvk-required-ok=%u\n",
+            count,
+            vmsvga3d_dxvk_has_extension(extensions, count,
+                                        VMSVGA3D_DXVK_VK_KHR_MAINTENANCE5) ?
+                1u : 0u,
+            vmsvga3d_dxvk_has_extension(extensions, count,
+                                        VMSVGA3D_DXVK_VK_KHR_PIPELINE_LIBRARY) ?
+                1u : 0u,
+            vmsvga3d_dxvk_has_extension(extensions, count,
+                                        VMSVGA3D_DXVK_VK_EXT_ROBUSTNESS2) ?
+                1u : 0u,
+            compatible ? 1u : 0u);
+
+    for (i = 0; i < count; i++) {
+        fprintf(stderr, "VMVGA-VK-EXT %s\n", extensions[i].extension_name);
+    }
+
+    g_free(extensions);
 }
 
 static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
@@ -2109,6 +2206,8 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
         .enabled_extension_names = required_instance_extensions,
     };
     void *vulkan;
+    const char *override_library;
+    const char *loaded_library = NULL;
     uint32_t api_version = 0;
     uint32_t instance_extension_count = 0;
     uint32_t physical_device_count = 0;
@@ -2117,10 +2216,32 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
     bool success = false;
     VMSVGA3DDxvkVkResult result;
 
-    vulkan = dlopen(VMSVGA3D_DXVK_VULKAN_SONAME, RTLD_NOW | RTLD_LOCAL);
+    override_library = g_getenv(VMSVGA3D_DXVK_VULKAN_LIBRARY_ENV);
+
+    if (override_library != NULL && override_library[0] != '\0') {
+        vulkan = dlopen(override_library, RTLD_NOW | RTLD_LOCAL);
+        if (vulkan != NULL) {
+            loaded_library = override_library;
+        } else {
+            fprintf(stderr, "VMVGA-VK-LOAD override %s failed: %s\n",
+                    override_library, dlerror());
+        }
+    } else {
+        vulkan = NULL;
+    }
+
+    if (vulkan == NULL) {
+        vulkan = dlopen(VMSVGA3D_DXVK_VULKAN_SONAME, RTLD_NOW | RTLD_LOCAL);
+        if (vulkan != NULL) {
+            loaded_library = VMSVGA3D_DXVK_VULKAN_SONAME;
+        }
+    }
 
     if (vulkan == NULL) {
         vulkan = dlopen(VMSVGA3D_DXVK_VULKAN_SONAME_ALT, RTLD_NOW | RTLD_LOCAL);
+        if (vulkan != NULL) {
+            loaded_library = VMSVGA3D_DXVK_VULKAN_SONAME_ALT;
+        }
     }
 
     if (vulkan == NULL) {
@@ -2154,8 +2275,19 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
 #undef VMSVGA3D_DXVK_LOAD_VULKAN
 
     result = enumerate_instance_version(&api_version);
-    if (result != VMSVGA3D_DXVK_VK_SUCCESS ||
-        api_version < VMSVGA3D_DXVK_VULKAN_API_1_3) {
+    if (result != VMSVGA3D_DXVK_VK_SUCCESS) {
+        error_setg(errp, "%s: failed to query the loader API version (%d)",
+                   loaded_library != NULL ? loaded_library : "<unknown>",
+                   result);
+        goto out;
+    }
+
+    fprintf(stderr, "VMVGA-VK-LOAD library=%s loader-api=%u.%u.%u\n",
+            loaded_library != NULL ? loaded_library : "<unknown>",
+            api_version >> 22, (api_version >> 12) & 0x3ffu,
+            api_version & 0xfffu);
+
+    if (api_version < VMSVGA3D_DXVK_VULKAN_API_1_3) {
         error_setg(errp, "DXVK requires a Vulkan 1.3 capable loader");
         goto out;
     }
@@ -2176,11 +2308,22 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
         }
     }
 
+    fprintf(stderr, "VMVGA-VK-INSTANCE extensions=%u headless-surface=%u\n",
+            instance_extension_count,
+            vmsvga3d_dxvk_has_extension(instance_extensions,
+                                        instance_extension_count,
+                                        VMSVGA3D_DXVK_VK_EXT_HEADLESS_SURFACE) ?
+                1u : 0u);
+
+    for (i = 0; i < instance_extension_count; i++) {
+        fprintf(stderr, "VMVGA-VK-IEXT %s\n",
+                instance_extensions[i].extension_name);
+    }
+
     vmsvga3d_dxvk_wsi_set_headless_surface_available(
         vmsvga3d_dxvk_has_extension(instance_extensions,
                                     instance_extension_count,
                                     VMSVGA3D_DXVK_VK_EXT_HEADLESS_SURFACE));
-
     result = create_instance(&create_info, NULL, &instance);
     if (result != VMSVGA3D_DXVK_VK_SUCCESS || instance == NULL) {
         error_setg(errp, "failed to create Vulkan 1.3 instance (%d)", result);
@@ -2213,6 +2356,8 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
         uint32_t device_api_version = 0;
 
         get_physical_device_properties(physical_devices[i], properties.bytes);
+        vmsvga3d_dxvk_dump_device(enumerate_device_extensions,
+                                   physical_devices[i], properties.bytes);
         memcpy(&device_api_version, properties.bytes, sizeof(device_api_version));
         if (device_api_version < VMSVGA3D_DXVK_VULKAN_API_1_3) {
             continue;
@@ -2230,7 +2375,7 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
     if (!compatible_device) {
         error_setg(errp,
                    "no Vulkan device satisfies DXVK D3D9 requirements "
-                   "(Vulkan 1.3, VK_KHR_maintenance5, VK_EXT_robustness2)");
+                   "(Vulkan 1.3, VK_KHR_maintenance5, VK_KHR_pipeline_library)");
         goto out;
     }
 
