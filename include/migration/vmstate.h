@@ -1005,34 +1005,55 @@ extern const VMStateInfo vmstate_info_qlist;
 
 #endif
 
-#define VMSTATE_UINT8_EQUAL(_f, _s, _err_hint)                        \
+/*
+ * 11.0.0 requires an explicit error hint on the *_EQUAL helpers, while the
+ * IA-64 device models ported from a newer QEMU omit it (upstream dropped the
+ * parameter).  Accept both forms: the hint defaults to NULL when absent.
+ */
+#define VMSTATE_UINT8_EQUAL(...)                                      \
+    VMSTATE_UINT8_EQUAL_I(__VA_ARGS__, NULL)
+#define VMSTATE_UINT8_EQUAL_I(_f, _s, _err_hint, ...)                 \
     VMSTATE_SINGLE_FULL(_f, _s, 0, 0,                                 \
                         vmstate_info_uint8_equal, uint8_t, _err_hint)
 
-#define VMSTATE_UINT16_EQUAL(_f, _s, _err_hint)                       \
+#define VMSTATE_UINT16_EQUAL(...)                                     \
+    VMSTATE_UINT16_EQUAL_I(__VA_ARGS__, NULL)
+#define VMSTATE_UINT16_EQUAL_I(_f, _s, _err_hint, ...)                \
     VMSTATE_SINGLE_FULL(_f, _s, 0, 0,                                 \
                         vmstate_info_uint16_equal, uint16_t, _err_hint)
 
-#define VMSTATE_UINT16_EQUAL_V(_f, _s, _v, _err_hint)                 \
+#define VMSTATE_UINT16_EQUAL_V(...)                                   \
+    VMSTATE_UINT16_EQUAL_V_I(__VA_ARGS__, NULL)
+#define VMSTATE_UINT16_EQUAL_V_I(_f, _s, _v, _err_hint, ...)          \
     VMSTATE_SINGLE_FULL(_f, _s, 0,  _v,                               \
                         vmstate_info_uint16_equal, uint16_t, _err_hint)
 
-#define VMSTATE_INT32_EQUAL(_f, _s, _err_hint)                        \
+#define VMSTATE_INT32_EQUAL(...)                                      \
+    VMSTATE_INT32_EQUAL_I(__VA_ARGS__, NULL)
+#define VMSTATE_INT32_EQUAL_I(_f, _s, _err_hint, ...)                 \
     VMSTATE_SINGLE_FULL(_f, _s, 0, 0,                                 \
                         vmstate_info_int32_equal, int32_t, _err_hint)
 
-#define VMSTATE_UINT32_EQUAL_V(_f, _s, _v, _err_hint)                 \
+#define VMSTATE_UINT32_EQUAL_V(...)                                   \
+    VMSTATE_UINT32_EQUAL_V_I(__VA_ARGS__, NULL)
+#define VMSTATE_UINT32_EQUAL_V_I(_f, _s, _v, _err_hint, ...)          \
     VMSTATE_SINGLE_FULL(_f, _s, 0,  _v,                               \
                         vmstate_info_uint32_equal, uint32_t, _err_hint)
 
-#define VMSTATE_UINT32_EQUAL(_f, _s, _err_hint)                       \
+#define VMSTATE_UINT32_EQUAL(...)                                     \
+    VMSTATE_UINT32_EQUAL_I(__VA_ARGS__, NULL)
+#define VMSTATE_UINT32_EQUAL_I(_f, _s, _err_hint, ...)                \
     VMSTATE_UINT32_EQUAL_V(_f, _s, 0, _err_hint)
 
-#define VMSTATE_UINT64_EQUAL_V(_f, _s, _v, _err_hint)                 \
+#define VMSTATE_UINT64_EQUAL_V(...)                                   \
+    VMSTATE_UINT64_EQUAL_V_I(__VA_ARGS__, NULL)
+#define VMSTATE_UINT64_EQUAL_V_I(_f, _s, _v, _err_hint, ...)          \
     VMSTATE_SINGLE_FULL(_f, _s, 0,  _v,                               \
                         vmstate_info_uint64_equal, uint64_t, _err_hint)
 
-#define VMSTATE_UINT64_EQUAL(_f, _s, _err_hint)                       \
+#define VMSTATE_UINT64_EQUAL(...)                                     \
+    VMSTATE_UINT64_EQUAL_I(__VA_ARGS__, NULL)
+#define VMSTATE_UINT64_EQUAL_I(_f, _s, _err_hint, ...)                \
     VMSTATE_UINT64_EQUAL_V(_f, _s, 0, _err_hint)
 
 #define VMSTATE_INT32_POSITIVE_LE(_f, _s)                             \
