@@ -18,7 +18,6 @@
 #include "qom/object.h"
 #include "hw/misc/iommu-testdev.h"
 
-#define TYPE_IOMMU_TESTDEV "iommu-testdev"
 OBJECT_DECLARE_SIMPLE_TYPE(IOMMUTestDevState, IOMMU_TESTDEV)
 
 struct IOMMUTestDevState {

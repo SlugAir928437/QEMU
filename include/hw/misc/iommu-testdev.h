@@ -14,6 +14,8 @@
 
 #include "hw/pci/pci.h"
 
+#define TYPE_IOMMU_TESTDEV          "iommu-testdev"
+
 #define IOMMU_TESTDEV_VENDOR_ID     PCI_VENDOR_ID_REDHAT
 #define IOMMU_TESTDEV_DEVICE_ID     PCI_DEVICE_ID_REDHAT_TEST
 
