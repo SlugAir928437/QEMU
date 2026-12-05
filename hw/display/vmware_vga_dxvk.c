@@ -447,6 +447,9 @@ struct vmsvga3d_dxvk_surface_s {
 #define VMSVGA3D_DXVK_CONFIG_FILE_VALUE "/dev/null"
 #define VMSVGA3D_DXVK_LOG_LEVEL_ENV "DXVK_LOG_LEVEL"
 #define VMSVGA3D_DXVK_LOG_LEVEL_QUIET "none"
+/* Consumed by the patched DXVK D3D9 backend: skip the implicit swapchain. */
+#define VMSVGA3D_DXVK_HEADLESS_SWAPCHAIN_ENV "DXVK_HEADLESS_SWAPCHAIN"
+#define VMSVGA3D_DXVK_HEADLESS_SWAPCHAIN_VALUE "1"
 
 /* Android 只提供 libvulkan.so（无 .so.1 版本号后缀），按顺序尝试两个名字。 */
 #define VMSVGA3D_DXVK_VULKAN_SONAME "libvulkan.so.1"
@@ -1843,9 +1846,14 @@ static bool vmsvga3d_dxvk_device_has_required_extensions(
 
 static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
 {
+    /*
+     * VK_EXT_headless_surface is optional: Android Vulkan drivers (e.g. Mali)
+     * do not implement it. vmvga never presents the D3D9 implicit swapchain,
+     * so when the extension is missing we skip swapchain creation (see the
+     * DXVK_HEADLESS_SWAPCHAIN patch) and only require VK_KHR_surface here.
+     */
     static const char *const required_instance_extensions[] = {
         VMSVGA3D_DXVK_VK_KHR_SURFACE,
-        VMSVGA3D_DXVK_VK_EXT_HEADLESS_SURFACE,
     };
     VMSVGA3DDxvkVkEnumerateInstanceVersion enumerate_instance_version = NULL;
     VMSVGA3DDxvkVkEnumerateInstanceExtensionProperties
@@ -1939,6 +1947,11 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
             goto out;
         }
     }
+
+    vmsvga3d_dxvk_wsi_set_headless_surface_available(
+        vmsvga3d_dxvk_has_extension(instance_extensions,
+                                    instance_extension_count,
+                                    VMSVGA3D_DXVK_VK_EXT_HEADLESS_SURFACE));
 
     result = create_instance(&create_info, NULL, &instance);
     if (result != VMSVGA3D_DXVK_VK_SUCCESS || instance == NULL) {
@@ -2169,6 +2182,40 @@ static void vmsvga3d_dxvk_restore_wsi_environment(bool restore)
     }
 }
 
+static bool vmsvga3d_dxvk_set_headless_swapchain_environment(bool *restore,
+                                                              Error **errp)
+{
+    const char *value = g_getenv(VMSVGA3D_DXVK_HEADLESS_SWAPCHAIN_ENV);
+
+    *restore = false;
+    if (value != NULL &&
+        strcmp(value, VMSVGA3D_DXVK_HEADLESS_SWAPCHAIN_VALUE) != 0) {
+        error_setg(errp, "%s is already set to %s",
+                   VMSVGA3D_DXVK_HEADLESS_SWAPCHAIN_ENV, value);
+        return false;
+    }
+
+    if (value == NULL) {
+        if (!g_setenv(VMSVGA3D_DXVK_HEADLESS_SWAPCHAIN_ENV,
+                      VMSVGA3D_DXVK_HEADLESS_SWAPCHAIN_VALUE, true)) {
+            error_setg(errp, "failed to set %s=%s",
+                       VMSVGA3D_DXVK_HEADLESS_SWAPCHAIN_ENV,
+                       VMSVGA3D_DXVK_HEADLESS_SWAPCHAIN_VALUE);
+            return false;
+        }
+        *restore = true;
+    }
+
+    return true;
+}
+
+static void vmsvga3d_dxvk_restore_headless_swapchain_environment(bool restore)
+{
+    if (restore) {
+        g_unsetenv(VMSVGA3D_DXVK_HEADLESS_SWAPCHAIN_ENV);
+    }
+}
+
 static bool vmsvga3d_dxvk_create_device(VMSVGA3DDxvk *dxvk,
                                          uint32_t width, uint32_t height,
                                          Error **errp)
@@ -2262,6 +2309,7 @@ VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
     bool config_environment_set = false;
     bool restore_log_environment = false;
     bool restore_wsi_environment = false;
+    bool restore_headless_swapchain_environment = false;
 
     width = width != 0 ? width : VMSVGA3D_DXVK_DEVICE_DEFAULT_WIDTH;
     height = height != 0 ? height : VMSVGA3D_DXVK_DEVICE_DEFAULT_HEIGHT;
@@ -2294,6 +2342,11 @@ VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
 
     config_environment_set = true;
     if (!vmsvga3d_dxvk_set_wsi_environment(&restore_wsi_environment, errp)) {
+        goto fail;
+    }
+
+    if (!vmsvga3d_dxvk_set_headless_swapchain_environment(
+            &restore_headless_swapchain_environment, errp)) {
         goto fail;
     }
 
@@ -2349,6 +2402,8 @@ VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
     }
 
     vmsvga3d_dxvk_restore_wsi_environment(restore_wsi_environment);
+    vmsvga3d_dxvk_restore_headless_swapchain_environment(
+        restore_headless_swapchain_environment);
 
     if (config_environment_set) {
         vmsvga3d_dxvk_restore_config_environment(saved_config_file);
@@ -2361,6 +2416,8 @@ VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
 
 fail:
     vmsvga3d_dxvk_restore_wsi_environment(restore_wsi_environment);
+    vmsvga3d_dxvk_restore_headless_swapchain_environment(
+        restore_headless_swapchain_environment);
 
     if (config_environment_set) {
         vmsvga3d_dxvk_restore_config_environment(saved_config_file);

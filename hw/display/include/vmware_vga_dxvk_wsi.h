@@ -40,4 +40,13 @@ void vmsvga3d_dxvk_wsi_resize(VMSVGA3DDxvkWsi *wsi, uint32_t width,
                                uint32_t height);
 void *vmsvga3d_dxvk_wsi_window(VMSVGA3DDxvkWsi *wsi);
 
+/*
+ * Hosts without VK_EXT_headless_surface (notably Android) cannot create the
+ * SurfaceKHR that DXVK normally uses for its implicit swapchain. Tell the WSI
+ * shim to stop advertising the extension so DXVK can still create its Vulkan
+ * instance; the D3D9 device is then created without an implicit swapchain.
+ */
+void vmsvga3d_dxvk_wsi_set_headless_surface_available(bool available);
+bool vmsvga3d_dxvk_wsi_headless_surface_available(void);
+
 #endif

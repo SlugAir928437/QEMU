@@ -406,15 +406,29 @@ static int vmsvga3d_dxvk_sdl_vulkan_load_library(const char *path)
     return 0;
 }
 
+/* Set by the device after probing the loader; Android lacks headless surfaces. */
+static bool vmsvga3d_dxvk_wsi_headless_surface_supported = true;
+
+void vmsvga3d_dxvk_wsi_set_headless_surface_available(bool available)
+{
+    vmsvga3d_dxvk_wsi_headless_surface_supported = available;
+}
+
+bool vmsvga3d_dxvk_wsi_headless_surface_available(void)
+{
+    return vmsvga3d_dxvk_wsi_headless_surface_supported;
+}
+
 static int vmsvga3d_dxvk_sdl_vulkan_get_instance_extensions(
     void *window, unsigned int *count, const char **names)
 {
-    static const char *extensions[] = {
-        VMSVGA3D_DXVK_VK_KHR_SURFACE,
-        VMSVGA3D_DXVK_VK_EXT_HEADLESS_SURFACE,
-    };
+    const char *extensions[2];
+    unsigned int extension_count = 0;
 
-    const unsigned int extension_count = G_N_ELEMENTS(extensions);
+    extensions[extension_count++] = VMSVGA3D_DXVK_VK_KHR_SURFACE;
+    if (vmsvga3d_dxvk_wsi_headless_surface_supported) {
+        extensions[extension_count++] = VMSVGA3D_DXVK_VK_EXT_HEADLESS_SURFACE;
+    }
 
     (void)window;
     if (count == NULL) {
@@ -433,7 +447,7 @@ static int vmsvga3d_dxvk_sdl_vulkan_get_instance_extensions(
         return 0;
     }
 
-    memcpy(names, extensions, sizeof(extensions));
+    memcpy(names, extensions, extension_count * sizeof(extensions[0]));
     *count = extension_count;
 
     return 1;
@@ -455,6 +469,12 @@ static int vmsvga3d_dxvk_sdl_vulkan_create_surface(
     if (!vmsvga3d_dxvk_wsi_valid_window(window) || instance == NULL ||
         surface == NULL) {
         vmsvga3d_dxvk_wsi_set_error("invalid headless Vulkan surface request");
+        return 0;
+    }
+
+    if (!vmsvga3d_dxvk_wsi_headless_surface_supported) {
+        vmsvga3d_dxvk_wsi_set_error(
+            "VK_EXT_headless_surface is unavailable on this host");
         return 0;
     }
 
