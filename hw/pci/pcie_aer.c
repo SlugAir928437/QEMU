@@ -363,6 +363,10 @@ static void pcie_aer_msg_root_port(PCIDevice *dev, const PCIEAERMsg *msg)
     }
     pci_set_long(aer_cap + PCI_ERR_ROOT_STATUS, root_status);
 
+    if (PCI_DEVICE_GET_CLASS(dev)->aer_notify) {
+        PCI_DEVICE_GET_CLASS(dev)->aer_notify(dev, msg);
+    }
+
     /* 6.2.4.1.2 Interrupt Generation */
     /* All the above did was set some bits in the status register.
      * Specifically these that match message severity.
