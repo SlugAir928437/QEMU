@@ -1188,7 +1188,9 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
     /* Now calculate the new entry */
     tn.addend = addend - addr_page;
 
-    tlb_set_compare(full, &tn, addr_page, read_flags,
+    /* TLB_FORCE_ST_LD applies to data loads, not instruction fetches. */
+    tlb_set_compare(full, &tn, addr_page,
+                    read_flags & ~TLB_FORCE_ST_LD,
                     MMU_INST_FETCH, prot & PAGE_EXEC);
 
     if (wp_flags & BP_MEM_READ) {
@@ -1203,7 +1205,9 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
     if (wp_flags & BP_MEM_WRITE) {
         write_flags |= TLB_WATCHPOINT;
     }
-    tlb_set_compare(full, &tn, addr_page, write_flags,
+    /* Stores retain the default guest ordering and need no slow path. */
+    tlb_set_compare(full, &tn, addr_page,
+                    write_flags & ~TLB_FORCE_ST_LD,
                     MMU_DATA_STORE, prot & PAGE_WRITE);
 
     copy_tlb_helper_locked(te, &tn);
@@ -1426,6 +1430,12 @@ static int probe_access_internal(CPUState *cpu, vaddr addr,
 
     *pfull = full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
     flags |= full->slow_flags[access_type];
+
+    if (unlikely(flags & TLB_FORCE_ST_LD)) {
+        /* Complete prior stores before the caller dereferences the pointer. */
+        smp_mb();
+        flags &= ~TLB_FORCE_ST_LD;
+    }
 
     /* Fold all "mmio-like" bits into TLB_MMIO.  This is not RAM.  */
     if (unlikely(flags & ~(TLB_WATCHPOINT | TLB_NOTDIRTY | TLB_CHECK_ALIGNED))
@@ -1848,6 +1858,15 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
         tcg_debug_assert((flags & TLB_BSWAP) == 0);
     }
 
+    if (unlikely(flags & TLB_FORCE_ST_LD)) {
+        /* Complete prior stores before the load helper accesses memory. */
+        smp_mb();
+        l->page[0].flags &= ~TLB_FORCE_ST_LD;
+        if (crosspage) {
+            l->page[1].flags &= ~TLB_FORCE_ST_LD;
+        }
+    }
+
     return crosspage;
 }
 
@@ -1928,6 +1947,12 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
     tlb_addr &= TLB_FLAGS_MASK & ~TLB_FORCE_SLOW;
     tlb_addr |= full->slow_flags[MMU_DATA_STORE];
     tlb_addr |= full->slow_flags[MMU_DATA_LOAD];
+
+    if (unlikely(tlb_addr & TLB_FORCE_ST_LD)) {
+        /* Complete prior stores before the atomic helper accesses memory. */
+        smp_mb();
+        tlb_addr &= ~TLB_FORCE_ST_LD;
+    }
 
     /* Notice an IO access or a needs-MMU-lookup access */
     if (unlikely(tlb_addr & (TLB_MMIO | TLB_DISCARD_WRITE))) {
