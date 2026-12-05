@@ -74,6 +74,7 @@ struct vmsvga3d_dxvk_wsi_s {
 #if UINTPTR_MAX == UINT64_MAX
 typedef Elf64_Ehdr VMSVGA3DElfEhdr;
 typedef Elf64_Phdr VMSVGA3DElfPhdr;
+typedef Elf64_Shdr VMSVGA3DElfShdr;
 typedef Elf64_Dyn VMSVGA3DElfDyn;
 typedef Elf64_Sym VMSVGA3DElfSym;
 typedef Elf64_Addr VMSVGA3DElfAddr;
@@ -83,6 +84,7 @@ typedef Elf64_Addr VMSVGA3DElfAddr;
 #elif UINTPTR_MAX == UINT32_MAX
 typedef Elf32_Ehdr VMSVGA3DElfEhdr;
 typedef Elf32_Phdr VMSVGA3DElfPhdr;
+typedef Elf32_Shdr VMSVGA3DElfShdr;
 typedef Elf32_Dyn VMSVGA3DElfDyn;
 typedef Elf32_Sym VMSVGA3DElfSym;
 typedef Elf32_Addr VMSVGA3DElfAddr;
@@ -556,11 +558,24 @@ static bool vmsvga3d_dxvk_wsi_build_elf(uint8_t **data, size_t *size,
     const size_t dynsym_count = symbol_count + 1;
     const size_t dynamic_count = 7;
     const size_t phdr_count = 3;
+    /* bionic（Android 链接器）要求 e_shentsize 合法，因此补一张最小节表。 */
+    const size_t shdr_count = 6;
+    static const char shstrtab[] =
+        "\0.dynsym\0.dynstr\0.hash\0.dynamic\0.shstrtab";
+    enum {
+        SHSTR_DYNSYM = 1,
+        SHSTR_DYNSTR = 9,
+        SHSTR_HASH = 17,
+        SHSTR_DYNAMIC = 23,
+        SHSTR_SHSTRTAB = 32,
+    };
     size_t phdr_offset = sizeof(VMSVGA3DElfEhdr);
     size_t dynamic_offset;
     size_t dynsym_offset;
     size_t dynstr_offset;
     size_t hash_offset;
+    size_t shstr_offset;
+    size_t shdr_offset;
     size_t dynstr_size = 1 + sizeof(VMSVGA3D_DXVK_SDL_SONAME);
     size_t hash_size;
     size_t file_size;
@@ -569,6 +584,7 @@ static bool vmsvga3d_dxvk_wsi_build_elf(uint8_t **data, size_t *size,
     uint8_t *image;
     VMSVGA3DElfEhdr *ehdr;
     VMSVGA3DElfPhdr *phdr;
+    VMSVGA3DElfShdr *shdr;
     VMSVGA3DElfDyn *dynamic;
     VMSVGA3DElfSym *dynsym;
     char *dynstr;
@@ -589,7 +605,10 @@ static bool vmsvga3d_dxvk_wsi_build_elf(uint8_t **data, size_t *size,
     hash_offset = vmsvga3d_dxvk_wsi_align(dynstr_offset + dynstr_size,
                                           sizeof(uint32_t));
     hash_size = (2 + 1 + dynsym_count) * sizeof(uint32_t);
-    file_size = hash_offset + hash_size;
+    shstr_offset = hash_offset + hash_size;
+    shdr_offset = vmsvga3d_dxvk_wsi_align(shstr_offset + sizeof(shstrtab),
+                                          _Alignof(VMSVGA3DElfShdr));
+    file_size = shdr_offset + shdr_count * sizeof(VMSVGA3DElfShdr);
 
     image = g_try_malloc0(file_size);
     if (image == NULL) {
@@ -614,6 +633,10 @@ static bool vmsvga3d_dxvk_wsi_build_elf(uint8_t **data, size_t *size,
     ehdr->e_phoff = phdr_offset;
     ehdr->e_phentsize = sizeof(VMSVGA3DElfPhdr);
     ehdr->e_phnum = phdr_count;
+    ehdr->e_shoff = shdr_offset;
+    ehdr->e_shentsize = sizeof(VMSVGA3DElfShdr);
+    ehdr->e_shnum = shdr_count;
+    ehdr->e_shstrndx = 5;
 
     phdr = (VMSVGA3DElfPhdr *)(image + phdr_offset);
     phdr[0].p_type = PT_LOAD;
@@ -680,6 +703,55 @@ static bool vmsvga3d_dxvk_wsi_build_elf(uint8_t **data, size_t *size,
     dynamic[5].d_tag = DT_SONAME;
     dynamic[5].d_un.d_val = soname_offset;
     dynamic[6].d_tag = DT_NULL;
+
+    memcpy(image + shstr_offset, shstrtab, sizeof(shstrtab));
+
+    shdr = (VMSVGA3DElfShdr *)(image + shdr_offset);
+
+    shdr[1].sh_name = SHSTR_DYNSYM;
+    shdr[1].sh_type = SHT_DYNSYM;
+    shdr[1].sh_flags = SHF_ALLOC;
+    shdr[1].sh_addr = dynsym_offset;
+    shdr[1].sh_offset = dynsym_offset;
+    shdr[1].sh_size = dynsym_count * sizeof(VMSVGA3DElfSym);
+    shdr[1].sh_link = 2;
+    shdr[1].sh_info = 1;
+    shdr[1].sh_addralign = _Alignof(VMSVGA3DElfSym);
+    shdr[1].sh_entsize = sizeof(VMSVGA3DElfSym);
+
+    shdr[2].sh_name = SHSTR_DYNSTR;
+    shdr[2].sh_type = SHT_STRTAB;
+    shdr[2].sh_flags = SHF_ALLOC;
+    shdr[2].sh_addr = dynstr_offset;
+    shdr[2].sh_offset = dynstr_offset;
+    shdr[2].sh_size = dynstr_size;
+    shdr[2].sh_addralign = 1;
+
+    shdr[3].sh_name = SHSTR_HASH;
+    shdr[3].sh_type = SHT_HASH;
+    shdr[3].sh_flags = SHF_ALLOC;
+    shdr[3].sh_addr = hash_offset;
+    shdr[3].sh_offset = hash_offset;
+    shdr[3].sh_size = hash_size;
+    shdr[3].sh_link = 1;
+    shdr[3].sh_addralign = sizeof(uint32_t);
+    shdr[3].sh_entsize = sizeof(uint32_t);
+
+    shdr[4].sh_name = SHSTR_DYNAMIC;
+    shdr[4].sh_type = SHT_DYNAMIC;
+    shdr[4].sh_flags = SHF_ALLOC;
+    shdr[4].sh_addr = dynamic_offset;
+    shdr[4].sh_offset = dynamic_offset;
+    shdr[4].sh_size = dynamic_count * sizeof(VMSVGA3DElfDyn);
+    shdr[4].sh_link = 2;
+    shdr[4].sh_addralign = _Alignof(VMSVGA3DElfDyn);
+    shdr[4].sh_entsize = sizeof(VMSVGA3DElfDyn);
+
+    shdr[5].sh_name = SHSTR_SHSTRTAB;
+    shdr[5].sh_type = SHT_STRTAB;
+    shdr[5].sh_offset = shstr_offset;
+    shdr[5].sh_size = sizeof(shstrtab);
+    shdr[5].sh_addralign = 1;
 
     *data = image;
     *size = file_size;
