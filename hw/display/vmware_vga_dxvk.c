@@ -438,6 +438,9 @@ struct vmsvga3d_dxvk_surface_s {
 
 #define VMSVGA3D_DXVK_D3D9_SONAME "libdxvk_d3d9.so.0"
 #define VMSVGA3D_DXVK_D3D11_SONAME "libdxvk_d3d11.so.0"
+/* Android 只能打包 lib*.so，打包进 APK 的是无版本号后缀的名字。 */
+#define VMSVGA3D_DXVK_D3D9_SONAME_ALT "libdxvk_d3d9.so"
+#define VMSVGA3D_DXVK_D3D11_SONAME_ALT "libdxvk_d3d11.so"
 #define VMSVGA3D_DXVK_WSI_ENV "DXVK_WSI_DRIVER"
 #define VMSVGA3D_DXVK_WSI_VALUE "SDL2"
 #define VMSVGA3D_DXVK_CONFIG_FILE_ENV "DXVK_CONFIG_FILE"
@@ -1653,8 +1656,14 @@ static bool vmsvga3d_dxvk_create_d3d11(VMSVGA3DDxvk *dxvk, Error **errp)
         dlopen(VMSVGA3D_DXVK_D3D11_SONAME, RTLD_NOW | RTLD_LOCAL);
 
     if (dxvk->d3d11_library == NULL) {
-        error_setg(errp, "failed to load %s: %s", VMSVGA3D_DXVK_D3D11_SONAME,
-                   dlerror());
+        dxvk->d3d11_library =
+            dlopen(VMSVGA3D_DXVK_D3D11_SONAME_ALT, RTLD_NOW | RTLD_LOCAL);
+    }
+
+    if (dxvk->d3d11_library == NULL) {
+        error_setg(errp, "failed to load %s or %s: %s",
+                   VMSVGA3D_DXVK_D3D11_SONAME,
+                   VMSVGA3D_DXVK_D3D11_SONAME_ALT, dlerror());
         return false;
     }
 
@@ -2295,8 +2304,13 @@ VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
 
     dxvk->d3d9_library = dlopen(VMSVGA3D_DXVK_D3D9_SONAME, RTLD_NOW | RTLD_LOCAL);
     if (dxvk->d3d9_library == NULL) {
-        error_setg(errp, "failed to load %s: %s", VMSVGA3D_DXVK_D3D9_SONAME,
-                   dlerror());
+        dxvk->d3d9_library =
+            dlopen(VMSVGA3D_DXVK_D3D9_SONAME_ALT, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (dxvk->d3d9_library == NULL) {
+        error_setg(errp, "failed to load %s or %s: %s",
+                   VMSVGA3D_DXVK_D3D9_SONAME,
+                   VMSVGA3D_DXVK_D3D9_SONAME_ALT, dlerror());
         goto fail;
     }
 
