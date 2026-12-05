@@ -41,6 +41,18 @@ typedef struct VirtualGfxConsole {
     DisplaySurface *ds;
     pixman_image_t *convert;
     cairo_surface_t *surface;
+    /*
+     * Limbo: the 2D display path renders the guest framebuffer through a
+     * GdkTexture (scaled by the GSK/GL renderer) instead of scaling it with
+     * cairo on the CPU.  texture_bytes owns the private pixel copy that
+     * texture references; both are released on display surface switch.
+     */
+    GdkTexture *texture;
+    GBytes *texture_bytes;
+    gboolean texture_dirty;
+    int texture_width;
+    int texture_height;
+    int texture_stride;
     double preferred_scale;
     double scale_x;
     double scale_y;

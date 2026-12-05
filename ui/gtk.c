@@ -57,6 +57,7 @@
 #if defined(CONFIG_VTE)
 #include <vte/vte.h>
 #endif
+#include <graphene.h>
 #include <math.h>
 
 #include "trace.h"
@@ -119,6 +120,8 @@ static void gd_ungrab_keyboard(GtkDisplayState *s);
 static void gd_update_cursor(VirtualConsole *vc);
 static void gd_menu_show_tabs(GtkDisplayState *s);
 static void gd_menu_show_menubar(GtkDisplayState *s);
+static void gd_texture_release(VirtualConsole *vc);
+static void gd_texture_sync(VirtualConsole *vc, int x, int y, int w, int h);
 static void gd_menu_full_screen(GtkDisplayState *s);
 static void gd_menu_zoom_in(GtkDisplayState *s);
 static void gd_menu_zoom_out(GtkDisplayState *s);
@@ -322,15 +325,8 @@ static void gd_update(DisplayChangeListener *dcl,
                       int fbx, int fby, int fbw, int fbh)
 {
     VirtualConsole *vc = container_of(dcl, VirtualConsole, gfx.dcl);
-    int wx_offset, wy_offset;
-    int ww_surface, wh_surface;
-    int ww_widget, wh_widget;
 
     trace_gd_update(vc->label, fbx, fby, fbw, fbh);
-
-    if (!gtk_widget_get_realized(vc->gfx.drawing_area)) {
-        return;
-    }
 
     if (vc->gfx.convert) {
         pixman_image_composite(PIXMAN_OP_SRC, vc->gfx.ds->image,
@@ -338,21 +334,14 @@ static void gd_update(DisplayChangeListener *dcl,
                                fbx, fby, 0, 0, fbx, fby, fbw, fbh);
     }
 
-    ww_surface = surface_width(vc->gfx.ds) * vc->gfx.scale_x;
-    wh_surface = surface_height(vc->gfx.ds) * vc->gfx.scale_y;
+    /*
+     * Refresh the pixel copy backing the GdkTexture even before the widget is
+     * realized, so the first frame drawn after realization is up to date.
+     */
+    gd_texture_sync(vc, fbx, fby, fbw, fbh);
 
     if (!gtk_widget_get_realized(vc->gfx.drawing_area)) {
         return;
-    }
-    ww_widget = gtk_widget_get_width(vc->gfx.drawing_area);
-    wh_widget = gtk_widget_get_height(vc->gfx.drawing_area);
-
-    wx_offset = wy_offset = 0;
-    if (ww_widget > ww_surface) {
-        wx_offset = (ww_widget - ww_surface) / 2;
-    }
-    if (wh_widget > wh_surface) {
-        wy_offset = (wh_widget - wh_surface) / 2;
     }
 
     gtk_widget_queue_draw(vc->gfx.drawing_area);
@@ -464,6 +453,14 @@ static void gd_switch(DisplayChangeListener *dcl,
                                pixman_image_get_width(vc->gfx.convert),
                                pixman_image_get_height(vc->gfx.convert));
     }
+
+    /*
+     * The framebuffer (or its converted copy) changed, so the private pixel
+     * buffer backing the GdkTexture is stale: drop it and copy the new frame.
+     */
+    gd_texture_release(vc);
+    gd_texture_sync(vc, 0, 0,
+                    surface_width(surface), surface_height(surface));
 
     if (resized) {
         gd_update_windowsize(vc);
@@ -665,6 +662,10 @@ static void gd_window_destroy(GtkWidget *widget, void *opaque)
 
         if (vc->gfx.dcl.con) {
             unregister_displaychangelistener(&vc->gfx.dcl);
+        }
+        if (vc->type == GD_VC_GFX) {
+            /* Drop the framebuffer copy kept for the GPU texture. */
+            gd_texture_release(vc);
         }
     }
 }
@@ -888,6 +889,251 @@ void gd_update_scale(VirtualConsole *vc, int ww, int wh, int fbw, int fbh)
 #endif
 }
 
+/*
+ * Limbo GTK 2D display: render the guest framebuffer through a GdkTexture.
+ *
+ * The stock QEMU 2D path repaints the drawing area with
+ * cairo_scale() + cairo_paint() for every update, i.e. it rescales the whole
+ * framebuffer in software on the CPU each frame.  SDL instead uploads the
+ * framebuffer into a GPU texture and lets the GPU do the scaling, which is
+ * why GTK felt much slower than SDL on the same machine.  Do the same here:
+ * the pixels are copied into a private buffer owned by a GBytes and wrapped
+ * in a GdkTexture, which the GSK renderer (GL on Android) scales on the GPU.
+ */
+
+/* Sampling filter for the guest picture; cairo's default was bilinear too. */
+#define GD_TEXTURE_SCALING_FILTER GSK_SCALING_FILTER_LINEAR
+
+/* pixman x8r8g8b8 is laid out as B,G,R,X in little-endian memory. */
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+#define GD_FRAMEBUFFER_MEMORY_FORMAT GDK_MEMORY_B8G8R8X8
+#else
+#define GD_FRAMEBUFFER_MEMORY_FORMAT GDK_MEMORY_X8R8G8B8
+#endif
+
+static void gd_texture_release(VirtualConsole *vc)
+{
+    g_clear_object(&vc->gfx.texture);
+    g_clear_pointer(&vc->gfx.texture_bytes, g_bytes_unref);
+    vc->gfx.texture_dirty = false;
+    vc->gfx.texture_width = 0;
+    vc->gfx.texture_height = 0;
+    vc->gfx.texture_stride = 0;
+}
+
+/* Make sure the private pixel buffer matches the current framebuffer. */
+static bool gd_texture_ensure(VirtualConsole *vc)
+{
+    int width, height, stride;
+    gpointer data;
+
+    if (!vc->gfx.ds) {
+        return false;
+    }
+
+    if (vc->gfx.convert) {
+        width = pixman_image_get_width(vc->gfx.convert);
+        height = pixman_image_get_height(vc->gfx.convert);
+        stride = pixman_image_get_stride(vc->gfx.convert);
+    } else {
+        width = surface_width(vc->gfx.ds);
+        height = surface_height(vc->gfx.ds);
+        stride = surface_stride(vc->gfx.ds);
+    }
+
+    if (width <= 0 || height <= 0 || stride <= 0) {
+        return false;
+    }
+
+    if (vc->gfx.texture_bytes &&
+        vc->gfx.texture_width == width &&
+        vc->gfx.texture_height == height &&
+        vc->gfx.texture_stride == stride) {
+        return true;
+    }
+
+    gd_texture_release(vc);
+
+    data = g_try_malloc_n((gsize)stride, height);
+    if (!data) {
+        return false;
+    }
+    /*
+     * Hand ownership of the buffer to the GBytes: it must stay alive as long
+     * as any texture (including one still held by a cached render node) uses
+     * it, even after the guest switches to a different framebuffer.
+     */
+    vc->gfx.texture_bytes = g_bytes_new_with_free_func(data,
+                                                       (gsize)stride * height,
+                                                       g_free, data);
+    vc->gfx.texture_width = width;
+    vc->gfx.texture_height = height;
+    vc->gfx.texture_stride = stride;
+    return true;
+}
+
+/* Copy a framebuffer region (in framebuffer coordinates) into the buffer. */
+static void gd_texture_sync(VirtualConsole *vc, int x, int y, int w, int h)
+{
+    const guint8 *src;
+    guint8 *dst;
+    int stride, row;
+
+    if (!gd_texture_ensure(vc) || w <= 0 || h <= 0) {
+        return;
+    }
+
+    x = MAX(x, 0);
+    y = MAX(y, 0);
+    w = MIN(w, vc->gfx.texture_width - x);
+    h = MIN(h, vc->gfx.texture_height - y);
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+
+    src = vc->gfx.convert
+        ? (const guint8 *)pixman_image_get_data(vc->gfx.convert)
+        : (const guint8 *)surface_data(vc->gfx.ds);
+    dst = g_bytes_get_data(vc->gfx.texture_bytes, NULL);
+    stride = vc->gfx.texture_stride;
+
+    for (row = 0; row < h; row++) {
+        memcpy(dst + (gsize)(y + row) * stride + (gsize)x * 4,
+               src + (gsize)(y + row) * stride + (gsize)x * 4,
+               (gsize)w * 4);
+    }
+    vc->gfx.texture_dirty = true;
+}
+
+/* Rebuild the GdkTexture from the private buffer after it changed. */
+static void gd_texture_flush(VirtualConsole *vc)
+{
+    if (!vc->gfx.texture_dirty || !vc->gfx.texture_bytes) {
+        return;
+    }
+
+    g_clear_object(&vc->gfx.texture);
+    vc->gfx.texture = gdk_memory_texture_new(vc->gfx.texture_width,
+                                             vc->gfx.texture_height,
+                                             GD_FRAMEBUFFER_MEMORY_FORMAT,
+                                             vc->gfx.texture_bytes,
+                                             vc->gfx.texture_stride);
+    vc->gfx.texture_dirty = false;
+}
+
+typedef struct GdDisplayArea {
+    GtkWidget parent_instance;
+    VirtualConsole *vc;
+} GdDisplayArea;
+
+typedef struct GdDisplayAreaClass {
+    GtkWidgetClass parent_class;
+} GdDisplayAreaClass;
+
+G_DEFINE_TYPE(GdDisplayArea, gd_display_area, GTK_TYPE_WIDGET)
+
+#define GD_TYPE_DISPLAY_AREA (gd_display_area_get_type())
+#define GD_DISPLAY_AREA(obj) \
+    (G_TYPE_CHECK_INSTANCE_CAST((obj), GD_TYPE_DISPLAY_AREA, GdDisplayArea))
+
+static void gd_display_area_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
+{
+    GdDisplayArea *area = GD_DISPLAY_AREA(widget);
+    VirtualConsole *vc = area->vc;
+    GtkDisplayState *s = vc->s;
+    int ww_widget, wh_widget, fbw, fbh;
+    double ww_surface, wh_surface, wx_offset, wy_offset;
+    GdkRGBA black = { 0.0f, 0.0f, 0.0f, 1.0f };
+    graphene_rect_t bounds;
+
+    ww_widget = gtk_widget_get_width(widget);
+    wh_widget = gtk_widget_get_height(widget);
+    if (ww_widget <= 0 || wh_widget <= 0) {
+        return;
+    }
+
+    /* Always paint the backdrop: letterbox/pillarbox bars are black. */
+    bounds = GRAPHENE_RECT_INIT(0, 0, ww_widget, wh_widget);
+    gtk_snapshot_append_color(snapshot, &black, &bounds);
+
+    if (!vc->gfx.ds) {
+        return;
+    }
+
+    gd_texture_flush(vc);
+    if (!vc->gfx.texture) {
+        return;
+    }
+
+    gd_update_monitor_refresh_rate(vc, widget);
+
+    fbw = surface_width(vc->gfx.ds);
+    fbh = surface_height(vc->gfx.ds);
+
+    gd_update_scale(vc, ww_widget, wh_widget, fbw, fbh);
+
+    ww_surface = fbw * vc->gfx.scale_x;
+    wh_surface = fbh * vc->gfx.scale_y;
+
+    wx_offset = wy_offset = 0;
+    if (ww_widget > ww_surface) {
+        wx_offset = (ww_widget - ww_surface) / 2;
+    }
+    if (wh_widget > wh_surface) {
+        wy_offset = (wh_widget - wh_surface) / 2;
+    }
+
+    /* Report the guest-visible size back to the guest (if it cares). */
+    if (!s->free_scale && !s->full_screen && vc->gfx.scale_x > 0) {
+#ifdef __LIMBO__
+        gd_set_ui_size(vc, (gint)ww_surface, (gint)wh_surface);
+#else
+        gd_set_ui_size(vc, ww_widget / vc->gfx.scale_x,
+                       wh_widget / vc->gfx.scale_y);
+#endif
+    }
+
+    bounds = GRAPHENE_RECT_INIT((float)wx_offset, (float)wy_offset,
+                                (float)ww_surface, (float)wh_surface);
+#if GTK_CHECK_VERSION(4, 10, 0)
+    gtk_snapshot_append_scaled_texture(snapshot, vc->gfx.texture,
+                                       GD_TEXTURE_SCALING_FILTER, &bounds);
+#else
+    {
+        graphene_point_t origin = GRAPHENE_POINT_INIT((float)wx_offset,
+                                                      (float)wy_offset);
+
+        gtk_snapshot_save(snapshot);
+        gtk_snapshot_translate(snapshot, &origin);
+        gtk_snapshot_scale(snapshot, (float)vc->gfx.scale_x,
+                           (float)vc->gfx.scale_y);
+        bounds = GRAPHENE_RECT_INIT(0, 0, fbw, fbh);
+        gtk_snapshot_append_texture(snapshot, vc->gfx.texture, &bounds);
+        gtk_snapshot_restore(snapshot);
+    }
+#endif
+}
+
+static void gd_display_area_class_init(GdDisplayAreaClass *klass)
+{
+    GtkWidgetClass *widget_class = GTK_WIDGET_CLASS(klass);
+
+    widget_class->snapshot = gd_display_area_snapshot;
+}
+
+static void gd_display_area_init(GdDisplayArea *area)
+{
+}
+
+static GtkWidget *gd_display_area_new(VirtualConsole *vc)
+{
+    GdDisplayArea *area;
+
+    area = g_object_new(GD_TYPE_DISPLAY_AREA, NULL);
+    area->vc = vc;
+    return GTK_WIDGET(area);
+}
+
 static void gd_draw_func(GtkDrawingArea *area, cairo_t *cr,
                          int width, int height, gpointer opaque)
 {
@@ -1055,7 +1301,7 @@ static gboolean gd_touch_handle(VirtualConsole *vc, int type,
 
     /* Map the widget (GTK logical) coordinates back into the guest
      * framebuffer, taking the letterbox offset and the uniform scale into
-     * account (same math as gd_motion_event / gd_draw_func). */
+     * account (same math as gd_motion_event / gd_display_area_snapshot). */
     ww_surface = surface_width(vc->gfx.ds) * vc->gfx.scale_x;
     wh_surface = surface_height(vc->gfx.ds) * vc->gfx.scale_y;
     ww_widget = gtk_widget_get_width(widget);
@@ -2114,8 +2360,12 @@ static void gd_connect_vc_gfx_controllers(VirtualConsole *vc)
     } else
 #endif
     {
-        gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), gd_draw_func,
-                                       vc, NULL);
+        /* The 2D console uses GdDisplayArea (texture snapshots), while the
+         * X11 EGL path still uses a plain GtkDrawingArea. */
+        if (GTK_IS_DRAWING_AREA(area)) {
+            gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), gd_draw_func,
+                                           vc, NULL);
+        }
     }
     if (qemu_console_is_graphic(vc->gfx.dcl.con)) {
         GtkGesture *click = gtk_gesture_click_new();
@@ -2331,11 +2581,11 @@ static void gd_vc_gfx_init(GtkDisplayState *s, VirtualConsole *vc,
     } else
 #endif
     {
-        vc->gfx.drawing_area = gtk_drawing_area_new();
+        vc->gfx.drawing_area = gd_display_area_new(vc);
         vc->gfx.dcl.ops = &dcl_ops;
     }
 
-    /* GtkDrawingArea sets focusable to FALSE in its init; 'can-focus' alone
+    /* The console widget is not focusable by default; 'can-focus' alone
      * is not enough to make it own the keyboard focus, so gtk_widget_grab_focus()
      * would refuse it.  Both flags are needed for key events to reach the
      * console. */
