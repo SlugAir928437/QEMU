@@ -10878,7 +10878,7 @@ static int vmsvga_pre_save(void *opaque)
     return 0;
 }
 
-static void vmsvga_post_save(void *opaque)
+static int vmsvga_post_save(void *opaque)
 {
     struct vmsvga_state_s *s = opaque;
 
@@ -10887,6 +10887,8 @@ static void vmsvga_post_save(void *opaque)
     memset(s->object_migration, 0, sizeof(s->object_migration));
     memset(s->cursor_migration, 0, sizeof(s->cursor_migration));
     memset(&s->mob_cursor_migration, 0, sizeof(s->mob_cursor_migration));
+
+    return 0;
 }
 
 static int vmsvga_restore_objects(struct vmsvga_state_s *s)
