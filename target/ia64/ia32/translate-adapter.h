@@ -228,7 +228,7 @@ static void ia64_ia32_gen_qemu_st_i128(TCGv_i128 value, TCGv_i64 addr,
 
 #define IA64_IA32_DEFINE_ATOMIC2(name, type)                           \
     static inline void ia64_ia32_##name(                               \
-        type result, TCGv_va addr, type value,                         \
+        type result, TCGv addr, type value,                            \
         TCGArg mmu_idx, MemOp memop)                                  \
     {                                                                  \
         gen_helper_alat_ensure_exclusive(tcg_env);                     \
@@ -238,7 +238,7 @@ static void ia64_ia32_gen_qemu_st_i128(TCGv_i128 value, TCGv_i64 addr,
 
 #define IA64_IA32_DEFINE_ATOMIC3(name, type)                           \
     static inline void ia64_ia32_##name(                               \
-        type result, TCGv_va addr, type old, type value,               \
+        type result, TCGv addr, type old, type value,                  \
         TCGArg mmu_idx, MemOp memop)                                  \
     {                                                                  \
         gen_helper_alat_ensure_exclusive(tcg_env);                     \
