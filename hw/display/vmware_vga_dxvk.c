@@ -2194,11 +2194,28 @@ static char *vmsvga3d_dxvk_sibling_library(const char *name)
 
     if (dladdr((void *)vmsvga3d_dxvk_sibling_library, &info) == 0 ||
         info.dli_fname == NULL) {
+        fprintf(stderr, "VMVGA-VK-SIBLING name=%s self=<unknown> mode=unknown\n",
+                name);
         return NULL;
+    }
+
+    /*
+     * AGP 8/9 默认 extractNativeLibs=false，.so 不落盘，而是从 APK 里直接映射，
+     * 此时 dli_fname 形如
+     *   /data/app/~~xxx/com.freshingair.limbo-yyy==/base.apk!/lib/arm64-v8a/libqemu-system-aarch64.so
+     * 里面那个目录不是真实路径，拼出来做 access 一定失败。这种情况下只能把
+     * 裸库名交回 linker：它在本应用的命名空间里能直接按名字找到 APK 内的库。
+     */
+    if (strstr(info.dli_fname, "!/") != NULL) {
+        fprintf(stderr, "VMVGA-VK-SIBLING name=%s self=%s mode=in-apk\n",
+                name, info.dli_fname);
+        return g_strdup(name);
     }
 
     slash = strrchr(info.dli_fname, '/');
     if (slash == NULL) {
+        fprintf(stderr, "VMVGA-VK-SIBLING name=%s self=%s mode=no-dir\n",
+                name, info.dli_fname);
         return NULL;
     }
 
@@ -2207,10 +2224,14 @@ static char *vmsvga3d_dxvk_sibling_library(const char *name)
     g_free(dir);
 
     if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+        fprintf(stderr, "VMVGA-VK-SIBLING name=%s self=%s mode=missing path=%s\n",
+                name, info.dli_fname, path);
         g_free(path);
         return NULL;
     }
 
+    fprintf(stderr, "VMVGA-VK-SIBLING name=%s self=%s mode=file path=%s\n",
+            name, info.dli_fname, path);
     return path;
 }
 
