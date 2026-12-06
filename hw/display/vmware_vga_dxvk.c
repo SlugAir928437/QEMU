@@ -471,6 +471,12 @@ struct vmsvga3d_dxvk_surface_s {
  * 才可能让 DXVK 看到设备厂商驱动以外的 Vulkan 实现。绝对路径优先。
  */
 #define VMSVGA3D_DXVK_VULKAN_LIBRARY_ENV "LIMBO_VULKAN_LIBRARY"
+/*
+ * DXVK 内部（src/vulkan/vulkan_loader.cpp）只按固定名字找 libvulkan.so，
+ * 不认识 LIMBO_VULKAN_LIBRARY。要让它也用同一个实现，得把这个路径翻成它认识的
+ * 变量名，否则宿主探测用的是 Turnip、DXVK 用的还是厂商驱动。
+ */
+#define VMSVGA3D_DXVK_LOADER_OVERRIDE_ENV "DXVK_VULKAN_LIBRARY"
 #define VMSVGA3D_DXVK_VULKAN_API_1_3 ((1u << 22) | (3u << 12))
 #define VMSVGA3D_DXVK_VK_SUCCESS 0
 #define VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_APPLICATION_INFO 0u
@@ -2589,6 +2595,34 @@ static void vmsvga3d_dxvk_restore_headless_swapchain_environment(bool restore)
     }
 }
 
+/*
+ * LIMBO_VULKAN_LIBRARY 为空时保持 DXVK 原来的行为（系统 loader），
+ * 非空时把它同步给 DXVK，并在设备建好后还原，避免影响同一进程里的后续加载。
+ */
+static void vmsvga3d_dxvk_set_vulkan_library_environment(bool *restore)
+{
+    const char *library = g_getenv(VMSVGA3D_DXVK_VULKAN_LIBRARY_ENV);
+
+    *restore = false;
+    if (library == NULL || library[0] == '\0') {
+        return;
+    }
+
+    if (g_setenv(VMSVGA3D_DXVK_LOADER_OVERRIDE_ENV, library, true)) {
+        *restore = true;
+    } else {
+        fprintf(stderr, "VMVGA: failed to pass %s to DXVK\n",
+                VMSVGA3D_DXVK_VULKAN_LIBRARY_ENV);
+    }
+}
+
+static void vmsvga3d_dxvk_restore_vulkan_library_environment(bool restore)
+{
+    if (restore) {
+        g_unsetenv(VMSVGA3D_DXVK_LOADER_OVERRIDE_ENV);
+    }
+}
+
 static bool vmsvga3d_dxvk_create_device(VMSVGA3DDxvk *dxvk,
                                          uint32_t width, uint32_t height,
                                          Error **errp)
@@ -2685,6 +2719,7 @@ static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
     bool restore_log_environment = false;
     bool restore_wsi_environment = false;
     bool restore_headless_swapchain_environment = false;
+    bool restore_loader_environment = false;
 
     width = width != 0 ? width : VMSVGA3D_DXVK_DEVICE_DEFAULT_WIDTH;
     height = height != 0 ? height : VMSVGA3D_DXVK_DEVICE_DEFAULT_HEIGHT;
@@ -2729,6 +2764,8 @@ static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
             &restore_headless_swapchain_environment, errp)) {
         goto fail;
     }
+
+    vmsvga3d_dxvk_set_vulkan_library_environment(&restore_loader_environment);
 
     dxvk->wsi = vmsvga3d_dxvk_wsi_create(width, height, errp);
     if (dxvk->wsi == NULL) {
@@ -2805,6 +2842,7 @@ static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
     vmsvga3d_dxvk_restore_wsi_environment(restore_wsi_environment);
     vmsvga3d_dxvk_restore_headless_swapchain_environment(
         restore_headless_swapchain_environment);
+    vmsvga3d_dxvk_restore_vulkan_library_environment(restore_loader_environment);
 
     if (config_environment_set) {
         vmsvga3d_dxvk_restore_config_environment(saved_config_file);
@@ -2820,6 +2858,7 @@ fail:
     vmsvga3d_dxvk_restore_wsi_environment(restore_wsi_environment);
     vmsvga3d_dxvk_restore_headless_swapchain_environment(
         restore_headless_swapchain_environment);
+    vmsvga3d_dxvk_restore_vulkan_library_environment(restore_loader_environment);
 
     if (config_environment_set) {
         vmsvga3d_dxvk_restore_config_environment(saved_config_file);
