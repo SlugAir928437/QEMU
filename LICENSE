@@ -25,3 +25,14 @@ or directories: bsd-user/, linux-user/, hw/vfio/, hw/xen/xen_pt*.
 4) QEMU is a trademark of Fabrice Bellard.
 
 Fabrice Bellard and the QEMU team
+
+--------------------------------------------------------------------------------
+本分支（Limbo fork）补充说明
+--------------------------------------------------------------------------------
+本仓库在上游 QEMU 之上新增或修改的文件（例如 hw/display/vmware_vga_dxvk.c、
+hw/display/vmware_vga_dxvk_wsi.c，及其在 hw/display/vmware_vga.c 中的接入点）
+由 Limbo Emulator Project 贡献，按 GNU General Public License version 2 or
+later 授权，与上游 QEMU 保持一致，不含任何专有代码。
+
+随 APK 一并分发的外部组件（DXVK、Vulkan-Loader、Mesa/Turnip 等）不属于本
+仓库，其许可与归属见 limbo 仓库的 NOTICE 与 LICENSES/ 目录。

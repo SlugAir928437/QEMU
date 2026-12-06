@@ -2,6 +2,18 @@
 QEMU README
 ===========
 
+Limbo fork
+==========
+
+本仓库是 Limbo Emulator（Android）使用的 QEMU 分支，在上游基础上增加了
+Android/bionic 构建适配、``qemu-vmvga`` 显示与 3D 直通（宿主侧用 DXVK 作为
+SVGA3D 渲染后端）、GTK4/SDL/AGL 等显示通道改动，以及若干加速后端（gunyah、
+gzvm、henge）与 IA-64 目标支持。
+
+构建入口不在本仓库，而在 limbo 仓库的
+``limbo-app/src/main/jni/Makefile``；3D 相关的新增文件为
+``hw/display/vmware_vga_dxvk.c``、``hw/display/vmware_vga_dxvk_wsi.c``。
+
 QEMU is a generic and open source machine & userspace emulator and
 virtualizer.
 
