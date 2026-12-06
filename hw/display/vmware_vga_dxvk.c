@@ -2254,14 +2254,21 @@ static char *vmsvga3d_dxvk_resolve_library(const char *env_name,
 static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
 {
     /*
-     * VK_EXT_headless_surface is optional: Android Vulkan drivers (e.g. Mali)
-     * do not implement it. vmvga never presents the D3D9 implicit swapchain,
-     * so when the extension is missing we skip swapchain creation (see the
-     * DXVK_HEADLESS_SWAPCHAIN patch) and only require VK_KHR_surface here.
+     * WSI 一律按可选处理：
+     *  - VK_EXT_headless_surface 只有少数桌面驱动有；
+     *  - VK_KHR_surface 在 Android 上通常由框架的 libvulkan 提供，ICD 自身
+     *    （例如 android-stub 形态的 Turnip）并不导出——它有 HMI（Android
+     *    hwvulkan HAL）入口，没有 vkCreateAndroidSurfaceKHR。
+     * vmvga 从不呈现 D3D9 的隐式交换链（见 DXVK_HEADLESS_SWAPCHAIN 补丁），
+     * 只离屏渲染再把像素读回 SVGA 帧缓冲，所以没有 surface 也能工作。
+     * 注意不能把不存在的扩展名塞进 vkCreateInstance，那会直接返回
+     * VK_ERROR_EXTENSION_NOT_PRESENT，所以下面按实际可用列表挑。
      */
-    static const char *const required_instance_extensions[] = {
+    static const char *const optional_instance_extensions[] = {
         VMSVGA3D_DXVK_VK_KHR_SURFACE,
     };
+    const char *enabled_instance_extensions[G_N_ELEMENTS(optional_instance_extensions)];
+    uint32_t enabled_instance_extension_count = 0;
     VMSVGA3DDxvkVkEnumerateInstanceVersion enumerate_instance_version = NULL;
     VMSVGA3DDxvkVkEnumerateInstanceExtensionProperties
         enumerate_instance_extensions = NULL;
@@ -2284,8 +2291,6 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
     VMSVGA3DDxvkVkInstanceCreateInfo create_info = {
         .s_type = VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .application_info = &application_info,
-        .enabled_extension_count = G_N_ELEMENTS(required_instance_extensions),
-        .enabled_extension_names = required_instance_extensions,
     };
     void *vulkan;
     g_autofree char *resolved_library = NULL;
@@ -2383,15 +2388,22 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
         goto out;
     }
 
-    for (i = 0; i < G_N_ELEMENTS(required_instance_extensions); i++) {
-        if (!vmsvga3d_dxvk_has_extension(instance_extensions,
-                                         instance_extension_count,
-                                         required_instance_extensions[i])) {
-            error_setg(errp, "Vulkan instance extension %s is unavailable",
-                       required_instance_extensions[i]);
-            goto out;
+    for (i = 0; i < G_N_ELEMENTS(optional_instance_extensions); i++) {
+        if (vmsvga3d_dxvk_has_extension(instance_extensions,
+                                        instance_extension_count,
+                                        optional_instance_extensions[i])) {
+            enabled_instance_extensions[enabled_instance_extension_count++] =
+                optional_instance_extensions[i];
+        } else {
+            fprintf(stderr,
+                    "VMVGA-VK-INSTANCE extension=%s absent，按离屏渲染继续\n",
+                    optional_instance_extensions[i]);
         }
     }
+
+    create_info.enabled_extension_count = enabled_instance_extension_count;
+    create_info.enabled_extension_names =
+        enabled_instance_extension_count > 0 ? enabled_instance_extensions : NULL;
 
     fprintf(stderr, "VMVGA-VK-INSTANCE extensions=%u headless-surface=%u\n",
             instance_extension_count,
