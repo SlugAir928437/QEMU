@@ -477,6 +477,12 @@ struct vmsvga3d_dxvk_surface_s {
  * 变量名，否则宿主探测用的是 Turnip、DXVK 用的还是厂商驱动。
  */
 #define VMSVGA3D_DXVK_LOADER_OVERRIDE_ENV "DXVK_VULKAN_LIBRARY"
+/* 随 APK 打包的 Khronos loader（Vulkan-Loader v1.3.261，aarch64）。 */
+#define VMSVGA3D_DXVK_VULKAN_LOADER_NAME "libvulkan_limbo.so"
+/* Turnip（Mesa freedreno）ICD，同样与 QEMU 同目录分发。 */
+#define VMSVGA3D_DXVK_VULKAN_ICD_ENV "LIMBO_VULKAN_ICD"
+#define VMSVGA3D_DXVK_VULKAN_ICD_NAME "libvulkan_turnip.so"
+#define VMSVGA3D_DXVK_VK_ICD_FILENAMES_ENV "VK_ICD_FILENAMES"
 #define VMSVGA3D_DXVK_VULKAN_API_1_3 ((1u << 22) | (3u << 12))
 #define VMSVGA3D_DXVK_VK_SUCCESS 0
 #define VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_APPLICATION_INFO 0u
@@ -2175,6 +2181,55 @@ static void vmsvga3d_dxvk_dump_device(
     g_free(extensions);
 }
 
+/*
+ * APK 里 loader、ICD 和 QEMU 自己的 .so 都在 nativeLibraryDir 下，用 dladdr 定位
+ * 本模块所在目录即可找到它们，不必让 Java 侧再传路径。
+ */
+static char *vmsvga3d_dxvk_sibling_library(const char *name)
+{
+    Dl_info info;
+    const char *slash;
+    char *dir;
+    char *path;
+
+    if (dladdr((void *)vmsvga3d_dxvk_sibling_library, &info) == 0 ||
+        info.dli_fname == NULL) {
+        return NULL;
+    }
+
+    slash = strrchr(info.dli_fname, '/');
+    if (slash == NULL) {
+        return NULL;
+    }
+
+    dir = g_strndup(info.dli_fname, slash - info.dli_fname + 1);
+    path = g_strconcat(dir, name, NULL);
+    g_free(dir);
+
+    if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+        g_free(path);
+        return NULL;
+    }
+
+    return path;
+}
+
+/*
+ * 先看环境变量（调试时可手工指向任意实现），再退回与 QEMU 同目录的打包件。
+ * 返回 NULL 表示用系统 loader。
+ */
+static char *vmsvga3d_dxvk_resolve_library(const char *env_name,
+                                           const char *bundled_name)
+{
+    const char *value = g_getenv(env_name);
+
+    if (value != NULL && value[0] != '\0') {
+        return g_strdup(value);
+    }
+
+    return vmsvga3d_dxvk_sibling_library(bundled_name);
+}
+
 static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
 {
     /*
@@ -2212,7 +2267,8 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
         .enabled_extension_names = required_instance_extensions,
     };
     void *vulkan;
-    const char *override_library;
+    g_autofree char *resolved_library = NULL;
+    char *override_library;
     const char *loaded_library = NULL;
     uint32_t api_version = 0;
     uint32_t instance_extension_count = 0;
@@ -2222,7 +2278,9 @@ static bool vmsvga3d_dxvk_vulkan_probe(Error **errp)
     bool success = false;
     VMSVGA3DDxvkVkResult result;
 
-    override_library = g_getenv(VMSVGA3D_DXVK_VULKAN_LIBRARY_ENV);
+    override_library = vmsvga3d_dxvk_resolve_library(
+        VMSVGA3D_DXVK_VULKAN_LIBRARY_ENV, VMSVGA3D_DXVK_VULKAN_LOADER_NAME);
+    resolved_library = override_library;
 
     if (override_library != NULL && override_library[0] != '\0') {
         vulkan = dlopen(override_library, RTLD_NOW | RTLD_LOCAL);
@@ -2596,30 +2654,61 @@ static void vmsvga3d_dxvk_restore_headless_swapchain_environment(bool restore)
 }
 
 /*
- * LIMBO_VULKAN_LIBRARY 为空时保持 DXVK 原来的行为（系统 loader），
- * 非空时把它同步给 DXVK，并在设备建好后还原，避免影响同一进程里的后续加载。
+ * LIMBO_VULKAN_LIBRARY / LIMBO_VULKAN_ICD 为空时退回与 QEMU 同目录的打包件；
+ * 两者都没有就保持原样（系统 loader + 厂商 ICD）。这里同时把 loader 路径
+ * 翻译成 DXVK 认识的 DXVK_VULKAN_LIBRARY，并把 ICD 挂到 VK_ICD_FILENAMES，
+ * 保证 QEMU 的探测和 DXVK 用的是同一套实现。
  */
-static void vmsvga3d_dxvk_set_vulkan_library_environment(bool *restore)
+static void vmsvga3d_dxvk_set_vulkan_library_environment(bool *restore_library,
+                                                        bool *restore_icd)
 {
-    const char *library = g_getenv(VMSVGA3D_DXVK_VULKAN_LIBRARY_ENV);
+    g_autofree char *library = vmsvga3d_dxvk_resolve_library(
+        VMSVGA3D_DXVK_VULKAN_LIBRARY_ENV, VMSVGA3D_DXVK_VULKAN_LOADER_NAME);
+    g_autofree char *icd = vmsvga3d_dxvk_resolve_library(
+        VMSVGA3D_DXVK_VULKAN_ICD_ENV, VMSVGA3D_DXVK_VULKAN_ICD_NAME);
+    const char *existing_icd = g_getenv(VMSVGA3D_DXVK_VK_ICD_FILENAMES_ENV);
 
-    *restore = false;
-    if (library == NULL || library[0] == '\0') {
+    *restore_library = false;
+    *restore_icd = false;
+
+    if (library != NULL) {
+        if (g_setenv(VMSVGA3D_DXVK_LOADER_OVERRIDE_ENV, library, true)) {
+            *restore_library = true;
+        } else {
+            fprintf(stderr, "VMVGA: failed to pass %s to DXVK\n", library);
+        }
+    }
+
+    if (icd == NULL) {
         return;
     }
 
-    if (g_setenv(VMSVGA3D_DXVK_LOADER_OVERRIDE_ENV, library, true)) {
-        *restore = true;
+    if (existing_icd != NULL) {
+        if (strcmp(existing_icd, icd) != 0) {
+            fprintf(stderr, "VMVGA: %s is already set to %s, keeping it\n",
+                    VMSVGA3D_DXVK_VK_ICD_FILENAMES_ENV, existing_icd);
+        }
+        return;
+    }
+
+    if (g_setenv(VMSVGA3D_DXVK_VK_ICD_FILENAMES_ENV, icd, true)) {
+        *restore_icd = true;
+        fprintf(stderr, "VMVGA-VK-ICD driver=%s\n", icd);
     } else {
-        fprintf(stderr, "VMVGA: failed to pass %s to DXVK\n",
-                VMSVGA3D_DXVK_VULKAN_LIBRARY_ENV);
+        fprintf(stderr, "VMVGA: failed to set %s\n",
+                VMSVGA3D_DXVK_VK_ICD_FILENAMES_ENV);
     }
 }
 
-static void vmsvga3d_dxvk_restore_vulkan_library_environment(bool restore)
+static void vmsvga3d_dxvk_restore_vulkan_library_environment(bool restore_library,
+                                                            bool restore_icd)
 {
-    if (restore) {
+    if (restore_library) {
         g_unsetenv(VMSVGA3D_DXVK_LOADER_OVERRIDE_ENV);
+    }
+
+    if (restore_icd) {
+        g_unsetenv(VMSVGA3D_DXVK_VK_ICD_FILENAMES_ENV);
     }
 }
 
@@ -2720,6 +2809,7 @@ static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
     bool restore_wsi_environment = false;
     bool restore_headless_swapchain_environment = false;
     bool restore_loader_environment = false;
+    bool restore_icd_environment = false;
 
     width = width != 0 ? width : VMSVGA3D_DXVK_DEVICE_DEFAULT_WIDTH;
     height = height != 0 ? height : VMSVGA3D_DXVK_DEVICE_DEFAULT_HEIGHT;
@@ -2738,6 +2828,13 @@ static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
     if (!vmsvga3d_dxvk_validate_environment(errp)) {
         goto fail_unlocked;
     }
+
+    /*
+     * 必须在探测之前设置：探测要用同一套 loader + ICD 才能看到 Turnip 报的
+     * Vulkan 1.3，否则量到的还是厂商驱动的 1.1.128。
+     */
+    vmsvga3d_dxvk_set_vulkan_library_environment(&restore_loader_environment,
+                                                 &restore_icd_environment);
 
     if (!vmsvga3d_dxvk_vulkan_probe(errp)) {
         goto fail_unlocked;
@@ -2764,8 +2861,6 @@ static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
             &restore_headless_swapchain_environment, errp)) {
         goto fail;
     }
-
-    vmsvga3d_dxvk_set_vulkan_library_environment(&restore_loader_environment);
 
     dxvk->wsi = vmsvga3d_dxvk_wsi_create(width, height, errp);
     if (dxvk->wsi == NULL) {
@@ -2842,7 +2937,8 @@ static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
     vmsvga3d_dxvk_restore_wsi_environment(restore_wsi_environment);
     vmsvga3d_dxvk_restore_headless_swapchain_environment(
         restore_headless_swapchain_environment);
-    vmsvga3d_dxvk_restore_vulkan_library_environment(restore_loader_environment);
+    vmsvga3d_dxvk_restore_vulkan_library_environment(restore_loader_environment,
+                                                     restore_icd_environment);
 
     if (config_environment_set) {
         vmsvga3d_dxvk_restore_config_environment(saved_config_file);
@@ -2858,7 +2954,6 @@ fail:
     vmsvga3d_dxvk_restore_wsi_environment(restore_wsi_environment);
     vmsvga3d_dxvk_restore_headless_swapchain_environment(
         restore_headless_swapchain_environment);
-    vmsvga3d_dxvk_restore_vulkan_library_environment(restore_loader_environment);
 
     if (config_environment_set) {
         vmsvga3d_dxvk_restore_config_environment(saved_config_file);
@@ -2870,6 +2965,9 @@ fail:
     vmsvga3d_dxvk_init_lock_held = 0;
     g_mutex_unlock(&vmsvga3d_dxvk_init_lock);
 fail_unlocked:
+    /* 探测失败时也要撤销，避免把 loader/ICD 变量留给后续的虚拟机。 */
+    vmsvga3d_dxvk_restore_vulkan_library_environment(restore_loader_environment,
+                                                     restore_icd_environment);
     vmsvga3d_dxvk_destroy(dxvk);
     return NULL;
 #else
