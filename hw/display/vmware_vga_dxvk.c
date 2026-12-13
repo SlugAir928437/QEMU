@@ -482,6 +482,13 @@ struct vmsvga3d_dxvk_surface_s {
 /* Turnip（Mesa freedreno）ICD，同样与 QEMU 同目录分发。 */
 #define VMSVGA3D_DXVK_VULKAN_ICD_ENV "LIMBO_VULKAN_ICD"
 #define VMSVGA3D_DXVK_VULKAN_ICD_NAME "libvulkan_turnip.so"
+/*
+ * PanVK（Mesa panfrost，mali_kbase）ICD：Mali GPU 上的 Vulkan 1.3+ 实现。
+ * Turnip 只认 kgsl（Adreno），PanVK 只认 mali_kbase（Mali），两者挂进同一份
+ * VK_ICD_FILENAMES 由 loader 各自枚举，拿不到设备的一方自然被跳过。
+ */
+#define VMSVGA3D_DXVK_VULKAN_ICD_PANVK_ENV "LIMBO_VULKAN_ICD_PANVK"
+#define VMSVGA3D_DXVK_VULKAN_ICD_PANVK_NAME "libvulkan_panvk.so"
 #define VMSVGA3D_DXVK_VK_ICD_FILENAMES_ENV "VK_ICD_FILENAMES"
 #define VMSVGA3D_DXVK_VULKAN_API_1_3 ((1u << 22) | (3u << 12))
 #define VMSVGA3D_DXVK_VK_SUCCESS 0
@@ -893,6 +900,9 @@ static volatile sig_atomic_t vmsvga3d_dxvk_guard_signo;
 static volatile sig_atomic_t vmsvga3d_dxvk_init_lock_held;
 static volatile sig_atomic_t vmsvga3d_dxvk_faulted;
 static uintptr_t vmsvga3d_dxvk_guard_pc;
+static uintptr_t vmsvga3d_dxvk_guard_lr;
+static uintptr_t vmsvga3d_dxvk_guard_fp;
+static uintptr_t vmsvga3d_dxvk_guard_sp;
 static uintptr_t vmsvga3d_dxvk_guard_fault_addr;
 
 typedef enum {
@@ -909,6 +919,38 @@ static uintptr_t vmsvga3d_dxvk_guard_signal_pc(void *context)
     return (uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP];
 #elif defined(__i386__)
     return (uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_EIP];
+#else
+    (void)context;
+    return 0;
+#endif
+}
+
+static uintptr_t vmsvga3d_dxvk_guard_signal_lr(void *context)
+{
+#if defined(__aarch64__)
+    return (uintptr_t)((ucontext_t *)context)->uc_mcontext.regs[30];
+#elif defined(__x86_64__)
+    return (uintptr_t)((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP];
+#else
+    (void)context;
+    return 0;
+#endif
+}
+
+static uintptr_t vmsvga3d_dxvk_guard_signal_fp(void *context)
+{
+#if defined(__aarch64__)
+    return (uintptr_t)((ucontext_t *)context)->uc_mcontext.regs[29];
+#else
+    (void)context;
+    return 0;
+#endif
+}
+
+static uintptr_t vmsvga3d_dxvk_guard_signal_sp(void *context)
+{
+#if defined(__aarch64__)
+    return (uintptr_t)((ucontext_t *)context)->uc_mcontext.sp;
 #else
     (void)context;
     return 0;
@@ -944,6 +986,9 @@ static void vmsvga3d_dxvk_guard_handler(int signo, siginfo_t *info,
         vmsvga3d_dxvk_guard_fault_addr =
             info != NULL ? (uintptr_t)info->si_addr : 0;
         vmsvga3d_dxvk_guard_pc = vmsvga3d_dxvk_guard_signal_pc(context);
+        vmsvga3d_dxvk_guard_lr = vmsvga3d_dxvk_guard_signal_lr(context);
+        vmsvga3d_dxvk_guard_fp = vmsvga3d_dxvk_guard_signal_fp(context);
+        vmsvga3d_dxvk_guard_sp = vmsvga3d_dxvk_guard_signal_sp(context);
         vmsvga3d_dxvk_guard_state = VMSVGA3D_DXVK_GUARD_TRIPPED;
         siglongjmp(vmsvga3d_dxvk_guard_jmp, 1);
     }
@@ -997,6 +1042,7 @@ static bool vmsvga3d_dxvk_guard_arm(Error **errp)
 
     vmsvga3d_dxvk_guard_signo = 0;
     vmsvga3d_dxvk_guard_pc = 0;
+    vmsvga3d_dxvk_guard_sp = 0;
     vmsvga3d_dxvk_guard_fault_addr = 0;
     vmsvga3d_dxvk_guard_tid = (sig_atomic_t)syscall(SYS_gettid);
     vmsvga3d_dxvk_guard_state = VMSVGA3D_DXVK_GUARD_ARMED;
@@ -2575,6 +2621,17 @@ static bool vmsvga3d_dxvk_set_log_environment(bool debug, char **saved,
     *restore = false;
 
     if (debug) {
+        /*
+         * DXVK Native 把日志写到 stderr，而 Android 应用的 fd 2 默认是
+         * /dev/null；同时给一份文件日志，便于定位初始化崩溃。
+         */
+        const char *tmpdir = g_getenv("TMPDIR");
+
+        g_setenv(VMSVGA3D_DXVK_LOG_LEVEL_ENV, "info", true);
+        if (tmpdir != NULL && tmpdir[0] != '\0') {
+            g_setenv("DXVK_LOG_PATH", tmpdir, true);
+            fprintf(stderr, "VMVGA-DXVK-LOG path=%s\n", tmpdir);
+        }
         return true;
     }
 
@@ -2687,22 +2744,39 @@ static void vmsvga3d_dxvk_restore_headless_swapchain_environment(bool restore)
 }
 
 /*
- * LIMBO_VULKAN_LIBRARY / LIMBO_VULKAN_ICD 为空时退回与 QEMU 同目录的打包件；
- * 两者都没有就保持原样（系统 loader + 厂商 ICD）。这里同时把 loader 路径
- * 翻译成 DXVK 认识的 DXVK_VULKAN_LIBRARY，并把 ICD 挂到 VK_ICD_FILENAMES，
- * 保证 QEMU 的探测和 DXVK 用的是同一套实现。
+ * LIMBO_VULKAN_LIBRARY / LIMBO_VULKAN_ICD / LIMBO_VULKAN_ICD_PANVK 为空时退回与
+ * QEMU 同目录的打包件；都没有就保持原样（系统 loader + 厂商 ICD）。这里同时把
+ * loader 路径翻译成 DXVK 认识的 DXVK_VULKAN_LIBRARY，并把 ICD 挂到
+ * VK_ICD_FILENAMES，保证 QEMU 的探测和 DXVK 用的是同一套实现。
+ *
+ * Turnip 与 PanVK 对应两套互斥的内核接口（kgsl / mali_kbase），合成一条
+ * “Turnip:PanVK” 交给 loader：loader 两个都扫，各自枚举物理设备，拿不到设备的
+ * 一方自然被跳过（单个 ICD 加载失败只记日志，不会中断后面的条目）。
+ * 这样既不用先猜 GPU 厂商，也不用为了第二次探测反复 dlopen/dlclose loader。
+ * Turnip 排在前面：Adreno 上第一个命中的就是它，少扫一份 30MB+ 的 ICD。
  */
 static void vmsvga3d_dxvk_set_vulkan_library_environment(bool *restore_library,
                                                         bool *restore_icd)
 {
     g_autofree char *library = vmsvga3d_dxvk_resolve_library(
         VMSVGA3D_DXVK_VULKAN_LIBRARY_ENV, VMSVGA3D_DXVK_VULKAN_LOADER_NAME);
-    g_autofree char *icd = vmsvga3d_dxvk_resolve_library(
+    g_autofree char *icd_turnip = vmsvga3d_dxvk_resolve_library(
         VMSVGA3D_DXVK_VULKAN_ICD_ENV, VMSVGA3D_DXVK_VULKAN_ICD_NAME);
+    g_autofree char *icd_panvk = vmsvga3d_dxvk_resolve_library(
+        VMSVGA3D_DXVK_VULKAN_ICD_PANVK_ENV, VMSVGA3D_DXVK_VULKAN_ICD_PANVK_NAME);
+    g_autofree char *icd = NULL;
     const char *existing_icd = g_getenv(VMSVGA3D_DXVK_VK_ICD_FILENAMES_ENV);
 
     *restore_library = false;
     *restore_icd = false;
+
+    if (icd_turnip != NULL && icd_panvk != NULL) {
+        icd = g_strconcat(icd_turnip, ":", icd_panvk, NULL);
+    } else if (icd_turnip != NULL) {
+        icd = g_strdup(icd_turnip);
+    } else if (icd_panvk != NULL) {
+        icd = g_strdup(icd_panvk);
+    }
 
     if (library != NULL) {
         if (g_setenv(VMSVGA3D_DXVK_LOADER_OVERRIDE_ENV, library, true)) {
@@ -2941,30 +3015,38 @@ static VMSVGA3DDxvk *vmsvga3d_dxvk_create_impl(uint32_t width, uint32_t height,
         goto fail;
     }
 
+    fprintf(stderr, "VMVGA-DXVK-STAGE=d3d9-create\n");
     dxvk->d3d9 = direct3d_create9(VMSVGA3D_DXVK_D3D_SDK_VERSION);
     if (dxvk->d3d9 == NULL) {
         error_setg(errp, "DXVK Direct3DCreate9 failed");
         goto fail;
     }
+    fprintf(stderr, "VMVGA-DXVK-STAGE=d3d9-create-ok\n");
 
+    fprintf(stderr, "VMVGA-DXVK-STAGE=device-create\n");
     if (!vmsvga3d_dxvk_create_device(dxvk, width, height, errp)) {
         goto fail;
     }
+    fprintf(stderr, "VMVGA-DXVK-STAGE=device-create-ok\n");
 
+    fprintf(stderr, "VMVGA-DXVK-STAGE=pristine-state\n");
     if (!vmsvga3d_dxvk_capture_pristine_state(dxvk)) {
         error_setg(errp, "DXVK D3D9 default state-block creation failed");
         goto fail;
     }
+    fprintf(stderr, "VMVGA-DXVK-STAGE=pristine-state-ok\n");
 
     /* D3D9 is the required base renderer. D3D11 is only an optional upgrade. */
     dxvk->ready = true;
     {
         Error *d3d11_err = NULL;
 
+        fprintf(stderr, "VMVGA-DXVK-STAGE=d3d11-create\n");
         if (vmsvga3d_dxvk_create_d3d11(dxvk, &d3d11_err)) {
             dxvk->d3d11_ready = true;
         }
         error_free(d3d11_err);
+        fprintf(stderr, "VMVGA-DXVK-STAGE=d3d11-create-done\n");
     }
 
     vmsvga3d_dxvk_restore_wsi_environment(restore_wsi_environment);
@@ -3017,6 +3099,89 @@ fail_unlocked:
  * 而不是陪着 QEMU 一起死。崩过一次就不再试——DXVK 的进程级全局状态和
  * 驱动侧的东西已经不可信，重试只会再崩一次或者死锁。
  */
+#if defined(CONFIG_LINUX) && defined(__ELF__)
+static void vmsvga3d_dxvk_log_fault_address(const char *tag, uintptr_t address)
+{
+    Dl_info info;
+
+    if (address != 0 && dladdr((void *)address, &info) != 0 &&
+        info.dli_fname != NULL) {
+        fprintf(stderr,
+                "VMVGA-DXVK-FAULT %s=0x%016" PRIxPTR
+                " lib=%s +0x%" PRIxPTR "\n",
+                tag, address, info.dli_fname,
+                address - (uintptr_t)info.dli_fbase);
+    } else {
+        fprintf(stderr,
+                "VMVGA-DXVK-FAULT %s=0x%016" PRIxPTR " lib=<unknown>\n",
+                tag, address);
+    }
+}
+
+/*
+ * 崩溃后把调用栈上指向 Turnip / DXVK / loader 的返回地址吐出来。信号处理器里
+ * 只记下 sp，真正解析放在 longjmp 回来之后做——一来 dladdr/fprintf 不是异步
+ * 信号安全的，二来崩溃时深层 Turnip 帧在故障 sp 之上、回来之后还没被新帧踩掉，
+ * 仍然可读。
+ */
+static void vmsvga3d_dxvk_log_fault_stack(void)
+{
+    uintptr_t sp = vmsvga3d_dxvk_guard_sp;
+    uintptr_t fp = vmsvga3d_dxvk_guard_fp;
+    uintptr_t *p;
+    uintptr_t *end;
+    int index = 0;
+
+    if (sp == 0) {
+        return;
+    }
+
+    /* 先按帧指针链走；Turnip 某些编译单元不带帧指针，走不动再退化成扫栈。 */
+    while (fp != 0 && index < 32) {
+        uintptr_t next_fp = ((uintptr_t *)fp)[0];
+        uintptr_t ret = ((uintptr_t *)fp)[1];
+
+        if (ret < 0x1000 || next_fp <= fp || (fp & 7) != 0) {
+            break;
+        }
+        vmsvga3d_dxvk_log_fault_address("frame", ret);
+        index++;
+        fp = next_fp;
+    }
+
+    if (index >= 3) {
+        return;
+    }
+
+    /* 扫栈：只保留能解析到 Turnip / DXVK / loader 的返回地址。 */
+    fprintf(stderr, "VMVGA-DXVK-FAULT stack-scan (sp=0x%016" PRIxPTR ")\n", sp);
+    end = (uintptr_t *)(sp + 64 * 1024);
+    for (p = (uintptr_t *)sp; p < end && index < 48; p++) {
+        Dl_info info;
+        uintptr_t val = *p;
+
+        if (val < 0x1000) {
+            continue;
+        }
+        if (dladdr((void *)val, &info) == 0 || info.dli_fname == NULL) {
+            continue;
+        }
+        if (strstr(info.dli_fname, "turnip") == NULL &&
+            strstr(info.dli_fname, "panvk") == NULL &&
+            strstr(info.dli_fname, "dxvk") == NULL &&
+            strstr(info.dli_fname, "vulkan_limbo") == NULL) {
+            continue;
+        }
+        fprintf(stderr,
+                "VMVGA-DXVK-FAULT stack[%02d] 0x%016" PRIxPTR
+                " lib=%s +0x%" PRIxPTR "\n",
+                index, val, info.dli_fname,
+                val - (uintptr_t)info.dli_fbase);
+        index++;
+    }
+}
+#endif
+
 VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
                                     const char *version, bool debug,
                                     Error **errp)
@@ -3056,6 +3221,10 @@ VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
             "for the rest of this process\n",
             vmsvga3d_dxvk_guard_signal_name(vmsvga3d_dxvk_guard_signo),
             vmsvga3d_dxvk_guard_pc, vmsvga3d_dxvk_guard_fault_addr);
+    vmsvga3d_dxvk_log_fault_address("pc", vmsvga3d_dxvk_guard_pc);
+    vmsvga3d_dxvk_log_fault_address("lr", vmsvga3d_dxvk_guard_lr);
+    vmsvga3d_dxvk_log_fault_address("fp", vmsvga3d_dxvk_guard_fp);
+    vmsvga3d_dxvk_log_fault_stack();
 
     error_setg(errp, "DXVK initialization crashed (%s at pc 0x%016" PRIxPTR
                      "); 3D acceleration is disabled for this process",

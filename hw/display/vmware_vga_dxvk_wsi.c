@@ -57,6 +57,12 @@ struct vmsvga3d_dxvk_wsi_s {
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
+#include <link.h>
+#include <sys/mman.h>
+
+#if defined(__ANDROID__)
+#include <android/dlext.h>
+#endif
 
 #include "qemu/memfd.h"
 
@@ -64,6 +70,12 @@ struct vmsvga3d_dxvk_wsi_s {
 /* Android 只提供 libvulkan.so（无 .so.1 版本号后缀）。 */
 #define VMSVGA3D_DXVK_VULKAN_SONAME "libvulkan.so.1"
 #define VMSVGA3D_DXVK_VULKAN_SONAME_ALT "libvulkan.so"
+/*
+ * DXVK 按这个变量选择它自己的 Vulkan loader；shim 枚举实例扩展时必须用
+ * 同一个 loader，否则会拿系统驱动的能力去回答 DXVK，最后请求了不存在的
+ * 扩展（系统有 VK_KHR_surface、随包 loader + Turnip 没有）。
+ */
+#define VMSVGA3D_DXVK_LOADER_OVERRIDE_ENV "DXVK_VULKAN_LIBRARY"
 #define VMSVGA3D_DXVK_VK_KHR_SURFACE "VK_KHR_surface"
 #define VMSVGA3D_DXVK_VK_EXT_HEADLESS_SURFACE "VK_EXT_headless_surface"
 #define VMSVGA3D_DXVK_VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT \
@@ -170,6 +182,18 @@ typedef VMSVGA3DDxvkVkResult (*VMSVGA3DDxvkVkCreateHeadlessSurface)(
     const VMSVGA3DDxvkVkHeadlessSurfaceCreateInfo *create_info,
     const void *allocator, VMSVGA3DDxvkVkSurface *surface);
 
+/* 名字带 wsi 前缀：本文件会被 vmware_vga_dxvk.c 包含进同一个编译单元，
+ * 后者已经定义了同布局的 VMSVGA3DDxvkVkExtensionProperties。 */
+typedef struct vmsvga3d_dxvk_wsi_vk_extension_properties_s {
+    char extension_name[256];
+    uint32_t spec_version;
+} VMSVGA3DDxvkWsiVkExtensionProperties;
+
+typedef VMSVGA3DDxvkVkResult
+    (*VMSVGA3DDxvkWsiVkEnumerateInstanceExtensionProperties)(
+        const char *layer_name, uint32_t *property_count,
+        VMSVGA3DDxvkWsiVkExtensionProperties *properties);
+
 typedef struct vmsvga3d_dxvk_wsi_symbol_s {
     const char *name;
     void (*function)(void);
@@ -180,6 +204,9 @@ static void *vmsvga3d_dxvk_wsi_shim;
 static void *vmsvga3d_dxvk_wsi_vulkan;
 static VMSVGA3DDxvkVkGetInstanceProcAddr vmsvga3d_dxvk_vk_get_proc_addr;
 static unsigned int vmsvga3d_dxvk_wsi_users;
+/* build_elf() 生成的 dynsym 位置与条目数，加载后用于修正符号基址。 */
+static size_t vmsvga3d_dxvk_wsi_dynsym_offset;
+static size_t vmsvga3d_dxvk_wsi_dynsym_count;
 static uint32_t vmsvga3d_dxvk_display_width = VMSVGA3D_DXVK_DEFAULT_WIDTH;
 static uint32_t vmsvga3d_dxvk_display_height = VMSVGA3D_DXVK_DEFAULT_HEIGHT;
 static const char *vmsvga3d_dxvk_wsi_error = "";
@@ -369,6 +396,7 @@ static void vmsvga3d_dxvk_sdl_set_window_size(void *window, int width,
 
 static int vmsvga3d_dxvk_sdl_vulkan_load_library(const char *path)
 {
+    const char *override;
     void *get_proc_addr;
 
     if (path != NULL && path[0] != '\0') {
@@ -378,8 +406,14 @@ static int vmsvga3d_dxvk_sdl_vulkan_load_library(const char *path)
 
     g_mutex_lock(&vmsvga3d_dxvk_wsi_lock);
     if (vmsvga3d_dxvk_wsi_vulkan == NULL) {
-        vmsvga3d_dxvk_wsi_vulkan =
-            dlopen(VMSVGA3D_DXVK_VULKAN_SONAME, RTLD_NOW | RTLD_LOCAL);
+        override = g_getenv(VMSVGA3D_DXVK_LOADER_OVERRIDE_ENV);
+        if (override != NULL && override[0] != '\0') {
+            vmsvga3d_dxvk_wsi_vulkan = dlopen(override, RTLD_NOW | RTLD_LOCAL);
+        }
+        if (vmsvga3d_dxvk_wsi_vulkan == NULL) {
+            vmsvga3d_dxvk_wsi_vulkan =
+                dlopen(VMSVGA3D_DXVK_VULKAN_SONAME, RTLD_NOW | RTLD_LOCAL);
+        }
         if (vmsvga3d_dxvk_wsi_vulkan == NULL) {
             vmsvga3d_dxvk_wsi_vulkan =
                 dlopen(VMSVGA3D_DXVK_VULKAN_SONAME_ALT, RTLD_NOW | RTLD_LOCAL);
@@ -406,6 +440,49 @@ static int vmsvga3d_dxvk_sdl_vulkan_load_library(const char *path)
     return 0;
 }
 
+/*
+ * 以 loader 实际报告的实例扩展为准：Turnip 在 android 形态下不编 WSI，
+ * 不会给出 VK_KHR_surface；把不存在的名字塞进 vkCreateInstance 会直接
+ * 返回 VK_ERROR_EXTENSION_NOT_PRESENT。
+ */
+static bool vmsvga3d_dxvk_sdl_vulkan_has_instance_extension(const char *name)
+{
+    VMSVGA3DDxvkWsiVkEnumerateInstanceExtensionProperties enumerate = NULL;
+    VMSVGA3DDxvkWsiVkExtensionProperties *properties;
+    VMSVGA3DDxvkVkVoidFunction entry;
+    uint32_t count = 0;
+    uint32_t i;
+    bool found = false;
+
+    if (vmsvga3d_dxvk_vk_get_proc_addr == NULL &&
+        vmsvga3d_dxvk_sdl_vulkan_load_library(NULL) != 0) {
+        return false;
+    }
+
+    entry = vmsvga3d_dxvk_vk_get_proc_addr(
+        NULL, "vkEnumerateInstanceExtensionProperties");
+    memcpy(&enumerate, &entry, sizeof(enumerate));
+    if (enumerate == NULL || enumerate(NULL, &count, NULL) != 0 || count == 0) {
+        return false;
+    }
+
+    properties = g_try_new0(VMSVGA3DDxvkWsiVkExtensionProperties, count);
+    if (properties == NULL) {
+        return false;
+    }
+    if (enumerate(NULL, &count, properties) == 0) {
+        for (i = 0; i < count; i++) {
+            if (strcmp(properties[i].extension_name, name) == 0) {
+                found = true;
+                break;
+            }
+        }
+    }
+    g_free(properties);
+
+    return found;
+}
+
 /* Set by the device after probing the loader; Android lacks headless surfaces. */
 static bool vmsvga3d_dxvk_wsi_headless_surface_supported = true;
 
@@ -425,8 +502,13 @@ static int vmsvga3d_dxvk_sdl_vulkan_get_instance_extensions(
     const char *extensions[2];
     unsigned int extension_count = 0;
 
-    extensions[extension_count++] = VMSVGA3D_DXVK_VK_KHR_SURFACE;
-    if (vmsvga3d_dxvk_wsi_headless_surface_supported) {
+    if (vmsvga3d_dxvk_sdl_vulkan_has_instance_extension(
+            VMSVGA3D_DXVK_VK_KHR_SURFACE)) {
+        extensions[extension_count++] = VMSVGA3D_DXVK_VK_KHR_SURFACE;
+    }
+    if (vmsvga3d_dxvk_wsi_headless_surface_supported &&
+        vmsvga3d_dxvk_sdl_vulkan_has_instance_extension(
+            VMSVGA3D_DXVK_VK_EXT_HEADLESS_SURFACE)) {
         extensions[extension_count++] = VMSVGA3D_DXVK_VK_EXT_HEADLESS_SURFACE;
     }
 
@@ -776,6 +858,108 @@ static bool vmsvga3d_dxvk_wsi_build_elf(uint8_t **data, size_t *size,
     *data = image;
     *size = file_size;
 
+    vmsvga3d_dxvk_wsi_dynsym_offset = dynsym_offset;
+    vmsvga3d_dxvk_wsi_dynsym_count = dynsym_count;
+
+    return true;
+}
+
+/*
+ * bionic 的 dlsym() 对 SHN_ABS 符号也会加上对象的 load bias，而这里
+ * 合成的 shim 用 st_value 直接保存 QEMU 进程内的绝对函数地址。
+ * glibc 对 SHN_ABS 直接返回 st_value，bionic 返回 base+st_value，
+ * 结果 DXVK 拿到的是“基址 + 绝对地址”的野指针（崩溃时 pc == fault
+ * addr）。加载后先测出该 bias，把 dynsym 里的绝对地址改写成相对基址
+ * 的值，两种链接器就都能解析出正确的函数指针。
+ *
+ * 注意 dlopen() 返回的是 linker 内部的句柄，不是 ELF 装载基址，因此
+ * 必须用 dl_iterate_phdr() 找到 memfd 对象的 dlpi_addr。
+ */
+typedef struct vmsvga3d_dxvk_wsi_base_lookup_s {
+    uintptr_t base;
+    bool found;
+} VMSVGA3DDxvkWsiBaseLookup;
+
+static int vmsvga3d_dxvk_wsi_base_callback(struct dl_phdr_info *info,
+                                           size_t size, void *opaque)
+{
+    VMSVGA3DDxvkWsiBaseLookup *lookup = opaque;
+    const char *name = info->dlpi_name;
+
+    (void)size;
+
+    if (name == NULL || *name == '\0') {
+        return 0;
+    }
+    if (strstr(name, VMSVGA3D_DXVK_SDL_SONAME) == NULL &&
+        strstr(name, "qemu-vmvga-dxvk-wsi") == NULL) {
+        return 0;
+    }
+
+    lookup->base = (uintptr_t)info->dlpi_addr;
+    lookup->found = true;
+    return 1;
+}
+
+static bool vmsvga3d_dxvk_wsi_rebase_symbols(void *shim, Error **errp)
+{
+    VMSVGA3DDxvkWsiBaseLookup lookup = { 0 };
+    VMSVGA3DElfSym *dynsym;
+    size_t index;
+    size_t page_size;
+    size_t span;
+    uintptr_t page;
+    void *probe;
+    uintptr_t bias;
+
+    probe = dlsym(shim, "SDL_GetError");
+    if (probe == NULL) {
+        error_setg(errp, "DXVK WSI shim has no SDL_GetError symbol");
+        return false;
+    }
+
+    bias = (uintptr_t)probe - (uintptr_t)vmsvga3d_dxvk_sdl_get_error;
+    if (bias == 0 || vmsvga3d_dxvk_wsi_dynsym_count == 0) {
+        return true;
+    }
+
+    dl_iterate_phdr(vmsvga3d_dxvk_wsi_base_callback, &lookup);
+    if (!lookup.found || lookup.base == 0 ||
+        memcmp((const void *)lookup.base, ELFMAG, SELFMAG) != 0) {
+        error_setg(errp, "failed to locate the DXVK WSI shim image");
+        return false;
+    }
+
+    dynsym = (VMSVGA3DElfSym *)(lookup.base +
+                                 vmsvga3d_dxvk_wsi_dynsym_offset);
+    span = vmsvga3d_dxvk_wsi_dynsym_count * sizeof(*dynsym);
+    page_size = (size_t)sysconf(_SC_PAGESIZE);
+    page = (uintptr_t)dynsym & ~(uintptr_t)(page_size - 1);
+
+    if (mprotect((void *)page, span + ((uintptr_t)dynsym - page),
+                 PROT_READ | PROT_WRITE) < 0) {
+        error_setg_errno(errp, errno, "failed to make DXVK WSI dynsym writable");
+        return false;
+    }
+
+    for (index = 0; index < vmsvga3d_dxvk_wsi_dynsym_count; index++) {
+        if (dynsym[index].st_shndx == SHN_ABS) {
+            dynsym[index].st_value -= bias;
+        }
+    }
+
+    if (mprotect((void *)page, span + ((uintptr_t)dynsym - page),
+                 PROT_READ) < 0) {
+        error_setg_errno(errp, errno, "failed to restore DXVK WSI dynsym");
+        return false;
+    }
+
+    probe = dlsym(shim, "SDL_GetError");
+    if (probe != (void *)vmsvga3d_dxvk_sdl_get_error) {
+        error_setg(errp, "DXVK WSI shim symbol fixup failed");
+        return false;
+    }
+
     return true;
 }
 
@@ -819,7 +1003,13 @@ static bool vmsvga3d_dxvk_wsi_load_shim(Error **errp)
 
     g_free(image);
 
-    if (fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) < 0) {
+    /*
+     * 这里不能再加 F_SEAL_WRITE：bionic 会无条件给 SHN_ABS 符号加
+     * load bias，我们要在加载后原地改写 dynsym（MAP_PRIVATE 的 COW
+     * 写）。F_SEAL_WRITE 会让这次写触发 SIGBUS。SHRINK/GROW 已在
+     * qemu_memfd_create() 中封好，F_SEAL_SEAL 防止后续再加封印。
+     */
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL) < 0) {
         error_setg_errno(errp, errno, "failed to seal DXVK WSI memfd");
         close(fd);
         return false;
@@ -827,9 +1017,32 @@ static bool vmsvga3d_dxvk_wsi_load_shim(Error **errp)
 
     snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
 
+#if defined(__ANDROID__)
+    /*
+     * Android 13 起 bionic 不再按路径加载 /proc/self/fd/N（SELinux 阻止重开
+     * 该路径），但允许用 android_dlopen_ext 直接从 fd 加载。memfd 的 SONAME
+     * 仍是 libSDL2-2.0.so.0，DXVK 之后按名字 dlopen 能命中已加载的这一份。
+     */
+    {
+        android_dlextinfo info = {
+            .flags = ANDROID_DLEXT_USE_LIBRARY_FD,
+            .library_fd = fd,
+        };
+
+        shim = android_dlopen_ext(VMSVGA3D_DXVK_SDL_SONAME,
+                                  RTLD_NOW | RTLD_LOCAL, &info);
+    }
+#else
     shim = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#endif
     if (shim == NULL) {
         error_setg(errp, "failed to load DXVK WSI memfd: %s", dlerror());
+        close(fd);
+        return false;
+    }
+
+    if (!vmsvga3d_dxvk_wsi_rebase_symbols(shim, errp)) {
+        dlclose(shim);
         close(fd);
         return false;
     }

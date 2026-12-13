@@ -8582,6 +8582,14 @@ static bool vmsvga_vmport_get_capabilities(void *opaque, uint32_t type,
     return true;
 }
 
+/* GuestRPC 日志开关：vmport 直接查询设备状态，不再递归遍历 QOM 树。 */
+static bool vmsvga_vmport_get_debug(void *opaque)
+{
+    struct vmsvga_state_s *s = opaque;
+
+    return s->debug;
+}
+
 static inline bool vmsvga_fifo_has_reg(struct vmsvga_state_s *s,
                                        uint32_t reg)
 {
@@ -11792,6 +11800,11 @@ static void pci_vmsvga_realize(PCIDevice *dev, Error **errp)
         VMVGA_TRACE_LOCAL(VMVGA_TRACE_STATE,
                           "VMPORT-CAPS registration unavailable");
     }
+    if (!vmport_register_svga_debug_provider(vmsvga_vmport_get_debug,
+                                             &s->chip)) {
+        VMVGA_TRACE_LOCAL(VMVGA_TRACE_STATE,
+                          "VMPORT-DEBUG registration unavailable");
+    }
 
     /*
      * BAR1 is the SVGA framebuffer/GART aperture.  Keep the ordinary VRAM
@@ -11916,29 +11929,11 @@ static TypeInfo vmsvga_info = {
           },
 };
 
-/*
- * Keep the stock QEMU type name as an alias: "-vga vmware" and the
- * "vmware-svga" class lookup in vl.c/hw/pci/pci.c still resolve to this
- * device, while "-device vmvga" is the new canonical name.
- */
-static TypeInfo vmsvga_compat_info = {
-      .name = "vmware-svga",
-      .parent = TYPE_PCI_DEVICE,
-      .instance_size = sizeof(struct pci_vmsvga_state_s),
-      .class_init = vmsvga_class_init,
-      .interfaces =
-          (InterfaceInfo[]){
-                {INTERFACE_CONVENTIONAL_PCI_DEVICE},
-                {},
-          },
-};
-
 static void vmsvga_register_types(void)
 {
     VPRINT("vmsvga_register_types was just executed\n");
 
     type_register_static(&vmsvga_info);
-    type_register_static(&vmsvga_compat_info);
 }
 
 type_init(vmsvga_register_types)

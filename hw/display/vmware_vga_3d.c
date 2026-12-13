@@ -5902,6 +5902,7 @@ static uint32_t vmsvga3d_build_vertex_decls(VMSVGA3DContext *context,
                                             SVGA3dVertexDecl *decls)
 {
     uint32_t i;
+    uint32_t stream_index;
 
     if (context == NULL) {
         return 0;
@@ -5917,10 +5918,19 @@ static uint32_t vmsvga3d_build_vertex_decls(VMSVGA3DContext *context,
         decls[i].identity.usage = element->usage;
         decls[i].identity.usageIndex = element->usageIndex;
 
-        if (element->stream < MIN(context->num_vertex_streams,
-                                      SVGA3D_MAX_VERTEX_ARRAYS)) {
-            SVGA3dVertexStream *stream =
-                &context->vertex_streams[element->stream];
+        /*
+         * stream 字节最高位是 RESPECT_STREAM 标志，不是流号的一部分。
+         * Win7 的 WDDM 驱动会置这一位；直接当流号会算出 0x80+n，永远越界，
+         * 于是每条声明都指向无效表面，整批绘制在协议校验阶段被丢弃。
+         */
+        stream_index = element->stream;
+        if (stream_index & SVGA3D_VERTEX_ELEMENT_RESPECT_STREAM) {
+            stream_index &= ~SVGA3D_VERTEX_ELEMENT_RESPECT_STREAM;
+        }
+
+        if (stream_index < MIN(context->num_vertex_streams,
+                               SVGA3D_MAX_VERTEX_ARRAYS)) {
+            SVGA3dVertexStream *stream = &context->vertex_streams[stream_index];
 
             decls[i].array.surfaceId = stream->sid;
             decls[i].array.offset = stream->offset + element->streamOffset;
@@ -5933,17 +5943,57 @@ static uint32_t vmsvga3d_build_vertex_decls(VMSVGA3DContext *context,
     return context->num_vertex_decls;
 }
 
+/*
+ * Win7 的 WDDM 驱动按“流”发 SET_VERTEX_DIVISORS（DWM 只用一条流，所以通常
+ * 只有 1 个），而下游校验按“顶点声明数”要求。进入校验前把按流形态展开成
+ * 按声明形态；客户机本来就按声明发时原样返回。两种形态都必须支持。
+ */
+static uint32_t vmsvga3d_draw_divisors_for(VMSVGA3DContext *context,
+                                           uint32_t num_decls,
+                                           SVGA3dVertexDivisor *scratch,
+                                           uint32_t capacity,
+                                           const SVGA3dVertexDivisor **out)
+{
+    uint32_t i;
+
+    *out = context->vertex_divisors;
+    if (context->num_vertex_divisors == 0 || num_decls == 0 ||
+        context->num_vertex_divisors == num_decls ||
+        num_decls > capacity) {
+        return context->num_vertex_divisors;
+    }
+
+    for (i = 0; i < num_decls; i++) {
+        uint32_t stream = context->vertex_decls[i].stream;
+
+        if (stream & SVGA3D_VERTEX_ELEMENT_RESPECT_STREAM) {
+            stream &= ~SVGA3D_VERTEX_ELEMENT_RESPECT_STREAM;
+        }
+        if (stream < context->num_vertex_divisors) {
+            scratch[i] = context->vertex_divisors[stream];
+        } else {
+            memset(&scratch[i], 0, sizeof(scratch[i]));
+        }
+    }
+    *out = scratch;
+
+    return num_decls;
+}
+
 static bool vmsvga3d_handle_draw(struct vmsvga_state_s *s,
                                   uint32_t cmd, int32_t *len,
                                   uint32_t fifo_start)
 {
     SVGA3dCmdDraw *body;
     SVGA3dVertexDecl decls[SVGA3D_MAX_VERTEX_ARRAYS];
+    SVGA3dVertexDivisor divisor_scratch[SVGA3D_MAX_VERTEX_ARRAYS];
     SVGA3dPrimitiveRange range;
     VMSVGA3DContext *context;
+    const SVGA3dVertexDivisor *divisors;
     void *payload;
     uint32_t size;
     uint32_t numDecls;
+    uint32_t divisorCount;
 
     (void)cmd;
     if (!vmsvga3d_fifo_read_payload(s, len, fifo_start, &payload, &size)) {
@@ -5956,6 +6006,9 @@ static bool vmsvga3d_handle_draw(struct vmsvga_state_s *s,
 
         if (context != NULL) {
             numDecls = vmsvga3d_build_vertex_decls(context, decls);
+            divisorCount = vmsvga3d_draw_divisors_for(
+                context, numDecls, divisor_scratch,
+                G_N_ELEMENTS(divisor_scratch), &divisors);
 
             memset(&range, 0, sizeof(range));
             range.primType = body->primitiveType;
@@ -5965,12 +6018,11 @@ static bool vmsvga3d_handle_draw(struct vmsvga_state_s *s,
 
             if (vmsvga3d_state_draw_primitives(
                     s, body->cid, numDecls, decls, 1, &range,
-                    context->num_vertex_divisors, context->vertex_divisors)) {
+                    divisorCount, divisors)) {
                 vmsvga3d_screen_target_prepare_d3d9_draw_live(s, body->cid);
                 if (vmsvga3d_d3d9_runtime_draw_primitives(
                         s, body->cid, numDecls, decls, 1, &range,
-                        context->num_vertex_divisors,
-                        context->vertex_divisors) ==
+                        divisorCount, divisors) ==
                     VMSVGA3D_D3D9_ACCEL_COMPLETE) {
                     vmsvga3d_screen_target_note_d3d9_draw_live(s, body->cid);
                     if (VMVGA_TRACE_LOCAL_ENABLED(VMVGA_TRACE_3D)) {
@@ -5992,11 +6044,14 @@ static bool vmsvga3d_handle_draw_indexed(struct vmsvga_state_s *s,
 {
     SVGA3dCmdDrawIndexed *body;
     SVGA3dVertexDecl decls[SVGA3D_MAX_VERTEX_ARRAYS];
+    SVGA3dVertexDivisor divisor_scratch[SVGA3D_MAX_VERTEX_ARRAYS];
     SVGA3dPrimitiveRange range;
     VMSVGA3DContext *context;
+    const SVGA3dVertexDivisor *divisors;
     void *payload;
     uint32_t size;
     uint32_t numDecls;
+    uint32_t divisorCount;
 
     (void)cmd;
     if (!vmsvga3d_fifo_read_payload(s, len, fifo_start, &payload, &size)) {
@@ -6009,6 +6064,9 @@ static bool vmsvga3d_handle_draw_indexed(struct vmsvga_state_s *s,
 
         if (context != NULL) {
             numDecls = vmsvga3d_build_vertex_decls(context, decls);
+            divisorCount = vmsvga3d_draw_divisors_for(
+                context, numDecls, divisor_scratch,
+                G_N_ELEMENTS(divisor_scratch), &divisors);
 
             memset(&range, 0, sizeof(range));
             range.primType = body->primitiveType;
@@ -6021,12 +6079,11 @@ static bool vmsvga3d_handle_draw_indexed(struct vmsvga_state_s *s,
 
             if (vmsvga3d_state_draw_primitives(
                     s, body->cid, numDecls, decls, 1, &range,
-                    context->num_vertex_divisors, context->vertex_divisors)) {
+                    divisorCount, divisors)) {
                 vmsvga3d_screen_target_prepare_d3d9_draw_live(s, body->cid);
                 if (vmsvga3d_d3d9_runtime_draw_primitives(
                         s, body->cid, numDecls, decls, 1, &range,
-                        context->num_vertex_divisors,
-                        context->vertex_divisors) ==
+                        divisorCount, divisors) ==
                     VMSVGA3D_D3D9_ACCEL_COMPLETE) {
                     vmsvga3d_screen_target_note_d3d9_draw_live(s, body->cid);
                     if (VMVGA_TRACE_LOCAL_ENABLED(VMVGA_TRACE_3D)) {

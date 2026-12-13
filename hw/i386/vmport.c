@@ -153,6 +153,9 @@ struct VMPortState {
     VMPortSVGACapabilityFunc *svga_capability_func;
     void *svga_capability_opaque;
 
+    VMPortSVGADebugFunc *svga_debug_func;
+    void *svga_debug_opaque;
+
     uint32_t vmware_vmx_version;
     uint8_t vmware_vmx_type;
 
@@ -186,6 +189,18 @@ bool vmport_register_svga_capability_provider(
 
     port_state->svga_capability_func = func;
     port_state->svga_capability_opaque = opaque;
+    return true;
+}
+
+bool vmport_register_svga_debug_provider(
+    VMPortSVGADebugFunc *func, void *opaque)
+{
+    if (port_state == NULL) {
+        return false;
+    }
+
+    port_state->svga_debug_func = func;
+    port_state->svga_debug_opaque = opaque;
     return true;
 }
 
@@ -353,22 +368,17 @@ static VMPortGuestRPCChannel *vmport_guestrpc_channel(VMPortState *s,
 
 static bool vmport_guestrpc_debug_enabled(VMPortState *s)
 {
-    Object *vmvga;
-
-    if (s->guestrpc_runtime.debug_resolved) {
-        return s->guestrpc_runtime.debug_enabled;
-    }
-
-    vmvga = object_resolve_path_type("", "vmvga", NULL);
-    if (!vmvga) {
+    /*
+     * 这里由 VMVGA 设备在 realize 时注册回调直接给出 debug 开关。
+     * 不能改用 object_resolve_path_type("", "vmvga", NULL)：它会从
+     * vCPU 线程递归遍历整棵 QOM 树，在 Win7/VMware Tools 发来第一条
+     * GuestRPC 时触发 SIGSEGV（崩溃在 g_hash_table_iter_next）。
+     */
+    if (s->svga_debug_func == NULL) {
         return false;
     }
 
-    s->guestrpc_runtime.debug_enabled =
-        object_property_get_bool(vmvga, "debug", NULL);
-    s->guestrpc_runtime.debug_resolved = true;
-
-    return s->guestrpc_runtime.debug_enabled;
+    return s->svga_debug_func(s->svga_debug_opaque);
 }
 
 static const bool vmport_guestrpc_trace_rpc = true;
