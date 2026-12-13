@@ -441,6 +441,8 @@ struct vmsvga3d_dxvk_surface_s {
 #include <signal.h>
 #include <ucontext.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define VMSVGA3D_DXVK_D3D9_SONAME "libdxvk_d3d9.so.0"
 #define VMSVGA3D_DXVK_D3D11_SONAME "libdxvk_d3d11.so.0"
@@ -3182,6 +3184,107 @@ static void vmsvga3d_dxvk_log_fault_stack(void)
 }
 #endif
 
+#if defined(CONFIG_LINUX) && defined(__ELF__)
+
+/*
+ * DXVK 预检：把整段初始化先放进 fork 出来的子进程里跑一遍。
+ *
+ * 上面的信号围栏只能保证"QEMU 不当场死"：DXVK 在初始化窗口里 Abort，
+ * siglongjmp 跳回 create()，vmvga 退回 2D。可进程级的 GPU 状态那时已经坏了 ——
+ * 实测（小米 psyche / Adreno 650 / MIUI V816.0.15.0，2026-12-13）：Turnip 在
+ * device-create 阶段 Abort 之后，同一个进程里的厂商 GLES（libGLESv2_adreno，
+ * SDL 的 2D 输出正是用它 glClear/RenderCopy 上屏）在二十几秒后 SIGSEGV，
+ * 第二段故障把 2D 输出也一起带走，用户看到的就是启动 25 秒后闪退。
+ *
+ * 所以先让子进程去试：崩了只死子进程，父进程一次都不加载 Turnip/DXVK，2D
+ * 输出继续走厂商 GLES，虚拟机照常起来。子进程能正常初始化，父进程再做一遍
+ * 真正的初始化（代价是多一次初始化，几百毫秒）。
+ *
+ * 可覆盖：LIMBO_DXVK_PROBE=inline 关掉预检（回到直接在父进程里初始化）。
+ */
+#define VMSVGA3D_DXVK_PROBE_TIMEOUT_SECONDS 20
+
+/* -1 = 还没试过；0 = 子进程里初始化失败；1 = 通过 */
+static int vmsvga3d_dxvk_probe_state = -1;
+
+static bool vmsvga3d_dxvk_probe_in_child(uint32_t width, uint32_t height,
+                                         const char *version, bool debug)
+{
+    const char *mode = getenv("LIMBO_DXVK_PROBE");
+    int status = 0;
+    pid_t pid;
+
+    if (vmsvga3d_dxvk_probe_state >= 0) {
+        return vmsvga3d_dxvk_probe_state == 1;
+    }
+
+    if (mode != NULL && g_ascii_strcasecmp(mode, "inline") == 0) {
+        vmsvga3d_dxvk_probe_state = 1;
+        return true;
+    }
+
+    fflush(NULL);
+    pid = fork();
+    if (pid < 0) {
+        /* 起不了子进程就别拦 3D：退回老路，至少行为不变。 */
+        fprintf(stderr, "VMVGA-DXVK-PROBE fork failed: %s; "
+                        "3D will be initialized in this process\n",
+                strerror(errno));
+        vmsvga3d_dxvk_probe_state = 1;
+        return true;
+    }
+
+    if (pid == 0) {
+        VMSVGA3DDxvk *probe;
+        Error *local_err = NULL;
+
+        /* 子进程只回答"这套驱动栈能不能初始化"：超时、任何致命信号、
+         * 初始化失败都算失败。父进程据此把 3D 钉成不可用。 */
+        alarm(VMSVGA3D_DXVK_PROBE_TIMEOUT_SECONDS);
+        signal(SIGSEGV, SIG_DFL);   /* 别让 LIMBO-CRASH 在子进程里刷屏 */
+        signal(SIGBUS, SIG_DFL);
+        signal(SIGILL, SIG_DFL);
+        signal(SIGFPE, SIG_DFL);
+        signal(SIGABRT, SIG_DFL);
+
+        probe = vmsvga3d_dxvk_create_impl(width, height, version, debug,
+                                          &local_err);
+        error_free(local_err);
+        _exit(probe != NULL ? 0 : 1);
+    }
+
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            status = -1;
+            break;
+        }
+    }
+
+    if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        fprintf(stderr, "VMVGA-DXVK-PROBE ok: initialization succeeded in the "
+                        "probe child; initializing 3D in this process\n");
+        vmsvga3d_dxvk_probe_state = 1;
+        return true;
+    }
+
+    vmsvga3d_dxvk_probe_state = 0;
+    if (status == -1) {
+        fprintf(stderr, "VMVGA-DXVK-PROBE failed: waitpid() failed: %s; "
+                        "keeping 2D only\n", strerror(errno));
+    } else if (WIFSIGNALED(status)) {
+        fprintf(stderr, "VMVGA-DXVK-PROBE failed: probe child died from "
+                        "%s(%d); keeping 2D only\n",
+                vmsvga3d_dxvk_guard_signal_name(WTERMSIG(status)),
+                WTERMSIG(status));
+    } else {
+        fprintf(stderr, "VMVGA-DXVK-PROBE failed: probe child exit=%d; "
+                        "keeping 2D only\n", WEXITSTATUS(status));
+    }
+    return false;
+}
+
+#endif /* CONFIG_LINUX && __ELF__ */
+
 VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
                                     const char *version, bool debug,
                                     Error **errp)
@@ -3190,6 +3293,20 @@ VMSVGA3DDxvk *vmsvga3d_dxvk_create(uint32_t width, uint32_t height,
     if (vmsvga3d_dxvk_faulted) {
         error_setg(errp, "DXVK is disabled for this process after an earlier "
                          "fatal fault during initialization");
+        return NULL;
+    }
+
+    /*
+     * 先让子进程试一遍（见 vmsvga3d_dxvk_probe_in_child 的注释）：初始化崩在
+     * 第三方驱动里时，围栏救得了 QEMU 不当场退出，救不了同一进程里剩下的厂商
+     * GLES，而 SDL 的 2D 输出正是靠厂商 GLES 上屏。既然这套驱动栈在这个进程
+     * 里初始化不了，就干脆别把它加载进来。
+     */
+    if (!vmsvga3d_dxvk_probe_in_child(width, height, version, debug)) {
+        vmsvga3d_dxvk_faulted = 1;
+        error_setg(errp, "DXVK initialization failed in the probe child "
+                         "process; 3D acceleration is disabled for this "
+                         "process");
         return NULL;
     }
 
