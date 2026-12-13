@@ -36,8 +36,14 @@ struct audio_model {
     void (*init)(const char *audiodev);
 };
 
-/* 9 selectable models (including the fork's cs4281) + NULL sentinel. */
-static struct audio_model audio_models[10];
+/*
+ * 9 selectable models (including the fork's cs4281) + NULL sentinel。
+ * 表按上游的 32 项留足余量：10 项时正好被 9 个注册点占满，assert 的
+ * "count < ARRAY_SIZE - 1" 余量为 0，再加任何一个模型就当场断言失败
+ * （2026-12-05 小米 POCO xaga 的 tombstone_40 就是这个断言：
+ *  ../hw/audio/model.c:55 audio_register_model: assertion failed）。
+ */
+static struct audio_model audio_models[32];
 static int audio_models_count;
 
 void audio_register_model_with_cb(const char *name, const char *descr,
