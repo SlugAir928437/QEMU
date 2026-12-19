@@ -1323,27 +1323,92 @@ static bool vmsvga3d_state_draw_primitives(
     struct vmsvga3d_state_s *state = s->svga3d;
     VMSVGA3DContext *context = vmsvga3d_context(s, cid);
     uint32_t i;
+    bool ok = true;
 
     if (state == NULL || context == NULL || vertex_decl_count == 0 ||
         vertex_decl_count > SVGA3D_MAX_VERTEX_ARRAYS || range_count == 0 ||
-        range_count > SVGA3D_MAX_DRAW_PRIMITIVE_RANGES || vertex_decls == NULL ||
-        ranges == NULL || (divisor_count != 0 && divisors == NULL) ||
-        (divisor_count != 0 && divisor_count != vertex_decl_count) ||
-        !vmsvga3d_draw_decls_valid(vertex_decls, vertex_decl_count) ||
-        !vmsvga3d_draw_vertex_surfaces_valid(state, vertex_decls,
-                                             vertex_decl_count) ||
-        !vmsvga3d_draw_ranges_valid(state, ranges, range_count)) {
-        return false;
-    }
-
-    for (i = 0; i < divisor_count; i++) {
-        if (divisors[i].indexedData && divisors[i].instanceData) {
-            return false;
+        range_count > SVGA3D_MAX_DRAW_PRIMITIVE_RANGES ||
+        vertex_decls == NULL || ranges == NULL ||
+        (divisor_count != 0 && divisors == NULL)) {
+        ok = false;
+    } else {
+        if (divisor_count != 0 && divisor_count != vertex_decl_count) {
+            ok = false;
+        }
+        if (!vmsvga3d_draw_decls_valid(vertex_decls, vertex_decl_count)) {
+            ok = false;
+        }
+        if (!vmsvga3d_draw_vertex_surfaces_valid(state, vertex_decls,
+                                                 vertex_decl_count)) {
+            ok = false;
+        }
+        if (!vmsvga3d_draw_ranges_valid(state, ranges, range_count)) {
+            ok = false;
+        }
+        for (i = 0; ok && i < divisor_count; i++) {
+            if (divisors[i].indexedData && divisors[i].instanceData) {
+                ok = false;
+            }
         }
     }
 
-    /* Protocol validation completes here; the FIFO handler executes D3D9. */
-    return true;
+    if (!ok && VMVGA_TRACE_LOCAL_ENABLED(VMVGA_TRACE_3D)) {
+        static int dbg_dp;
+        if (dbg_dp < 8) {
+            dbg_dp++;
+            fprintf(stderr,
+                    "VMVGA-DP-REJECT cid=%u dcount=%u rcount=%u divcount=%u "
+                    "state=%u ctx=%u dvalid=%u svalid=%u rvalid=%u\n",
+                    cid, vertex_decl_count, range_count, divisor_count,
+                    state != NULL, context != NULL,
+                    vertex_decls != NULL && vertex_decl_count > 0 &&
+                        vertex_decl_count <= SVGA3D_MAX_VERTEX_ARRAYS &&
+                        vmsvga3d_draw_decls_valid(vertex_decls,
+                                                  vertex_decl_count),
+                    state != NULL && vertex_decls != NULL &&
+                        vertex_decl_count > 0 &&
+                        vertex_decl_count <= SVGA3D_MAX_VERTEX_ARRAYS &&
+                        vmsvga3d_draw_vertex_surfaces_valid(state, vertex_decls,
+                                                            vertex_decl_count),
+                    state != NULL && ranges != NULL && range_count > 0 &&
+                        range_count <= SVGA3D_MAX_DRAW_PRIMITIVE_RANGES &&
+                        vmsvga3d_draw_ranges_valid(state, ranges, range_count));
+            if (vertex_decls != NULL && vertex_decl_count > 0 &&
+                vertex_decl_count <= SVGA3D_MAX_VERTEX_ARRAYS) {
+                fprintf(stderr,
+                        "VMVGA-DP-REJECT decl0 t=%u m=%u u=%u ui=%u sid=%u "
+                        "off=%u stride=%u\n",
+                        vertex_decls[0].identity.type,
+                        vertex_decls[0].identity.method,
+                        vertex_decls[0].identity.usage,
+                        vertex_decls[0].identity.usageIndex,
+                        vertex_decls[0].array.surfaceId,
+                        vertex_decls[0].array.offset,
+                        vertex_decls[0].array.stride);
+            }
+            if (ranges != NULL && range_count > 0 &&
+                range_count <= SVGA3D_MAX_DRAW_PRIMITIVE_RANGES) {
+                fprintf(stderr,
+                        "VMVGA-DP-REJECT range0 prim=%u cnt=%u isid=%u "
+                        "ioff=%u istride=%u iwidth=%u\n",
+                        ranges[0].primType, ranges[0].primitiveCount,
+                        ranges[0].indexArray.surfaceId,
+                        ranges[0].indexArray.offset,
+                        ranges[0].indexArray.stride,
+                        ranges[0].indexWidth);
+            }
+            if (divisors != NULL && divisor_count > 0 &&
+                divisor_count <= SVGA3D_MAX_VERTEX_ARRAYS) {
+                fprintf(stderr,
+                        "VMVGA-DP-REJECT div0 value=0x%08x count=%u idx=%u "
+                        "inst=%u\n",
+                        divisors[0].value, divisors[0].count,
+                        divisors[0].indexedData, divisors[0].instanceData);
+            }
+        }
+    }
+
+    return ok;
 }
 
 static bool vmsvga3d_state_set_scissor(struct vmsvga_state_s *s,
