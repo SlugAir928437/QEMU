@@ -1,0 +1,81 @@
+{
+ "schema": "rust-anything/bridge@1",
+ "root": "../..",
+ "unit": "util/bufferiszero.c",
+ "language": "c",
+ "kind": "c-abi",
+ "crate_name": "bufferiszero-rs",
+ "exports": [
+  {
+   "name": "buffer_is_zero_ool",
+   "file": "util/bufferiszero.c",
+   "line": 89,
+   "params": [
+    {
+     "name": "buf",
+     "ts_type": "bytes",
+     "optional": false,
+     "rest": false,
+     "native_type": "const void*"
+    },
+    {
+     "name": "len",
+     "ts_type": "len:0",
+     "optional": false,
+     "rest": false,
+     "native_type": "size_t"
+    }
+   ],
+   "returns": "boolean",
+   "is_async": false,
+   "is_generator": false,
+   "type_params": [],
+   "uses_instanceof": false,
+   "native_return": "bool",
+   "prototype": "bool buffer_is_zero_ool(const void *buf, size_t len)"
+  },
+  {
+   "name": "buffer_is_zero_ge256",
+   "file": "util/bufferiszero.c",
+   "line": 108,
+   "params": [
+    {
+     "name": "buf",
+     "ts_type": "bytes",
+     "optional": false,
+     "rest": false,
+     "native_type": "const void*"
+    },
+    {
+     "name": "len",
+     "ts_type": "len:0",
+     "optional": false,
+     "rest": false,
+     "native_type": "size_t"
+    }
+   ],
+   "returns": "boolean",
+   "is_async": false,
+   "is_generator": false,
+   "type_params": [],
+   "uses_instanceof": false,
+   "native_return": "bool",
+   "prototype": "bool buffer_is_zero_ge256(const void *buf, size_t len)"
+  },
+  {
+   "name": "test_buffer_is_zero_next_accel",
+   "file": "util/bufferiszero.c",
+   "line": 113,
+   "params": [],
+   "returns": "boolean",
+   "is_async": false,
+   "is_generator": false,
+   "type_params": [],
+   "uses_instanceof": false,
+   "native_return": "bool",
+   "prototype": "bool test_buffer_is_zero_next_accel(void)"
+  }
+ ],
+ "classes": [],
+ "js_only": []
+}
