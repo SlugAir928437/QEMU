@@ -5938,6 +5938,20 @@ static uint32_t vmsvga3d_build_vertex_decls(VMSVGA3DContext *context,
         } else {
             decls[i].array.surfaceId = SVGA3D_INVALID_ID;
         }
+
+        if (VMVGA_TRACE_LOCAL_ENABLED(VMVGA_TRACE_3D)) {
+            static int dbg_vd;
+            if (dbg_vd < 6) {
+                dbg_vd++;
+                fprintf(stderr,
+                        "VMVGA-VD i=%u raw_stream=0x%x stream_index=%u "
+                        "num_streams=%u sid=%u off=%u stride=%u\n",
+                        i, element->stream, stream_index,
+                        context->num_vertex_streams,
+                        decls[i].array.surfaceId, decls[i].array.offset,
+                        decls[i].array.stride);
+            }
+        }
     }
 
     return context->num_vertex_decls;
