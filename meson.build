@@ -4533,6 +4533,7 @@ foreach target : target_dirs
                c_args: c_args,
                dependencies: arch_deps + exe['dependencies'],
                objects: lib.extract_all_objects(recursive: true),
+               link_with: host_machine.cpu_family() == 'aarch64' and is_variable('bufferiszero_rs') ? [bufferiszero_rs] : [],
                link_depends: [block_syms, qemu_syms],
                link_args: link_args,
                win_subsystem: exe['win_subsystem'])

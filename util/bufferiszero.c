@@ -25,6 +25,7 @@
 #include "qemu/cutils.h"
 #include "qemu/bswap.h"
 #include "host/cpuinfo.h"
+#include "bufferiszero_rs.h"
 
 typedef bool (*biz_accel_fn)(const void *, size_t);
 
@@ -88,35 +89,18 @@ static unsigned accel_index;
 
 bool buffer_is_zero_ool(const void *buf, size_t len)
 {
-    if (unlikely(len == 0)) {
-        return true;
-    }
-    if (!buffer_is_zero_sample3(buf, len)) {
-        return false;
-    }
-    /* All bytes are covered for any len <= 3.  */
-    if (unlikely(len <= 3)) {
-        return true;
-    }
-
-    if (likely(len >= 256)) {
-        return buffer_is_zero_accel(buf, len);
-    }
-    return buffer_is_zero_int_lt256(buf, len);
+    /* Rust port: rust/bufferiszero-rs (see util/meson.build). */
+    return rust_anything_buffer_is_zero_ool(buf, len);
 }
 
 bool buffer_is_zero_ge256(const void *buf, size_t len)
 {
-    return buffer_is_zero_accel(buf, len);
+    return rust_anything_buffer_is_zero_ge256(buf, len);
 }
 
 bool test_buffer_is_zero_next_accel(void)
 {
-    if (accel_index != 0) {
-        buffer_is_zero_accel = accel_table[--accel_index];
-        return true;
-    }
-    return false;
+    return rust_anything_test_buffer_is_zero_next_accel();
 }
 
 static void __attribute__((constructor)) init_accel(void)

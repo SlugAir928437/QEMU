@@ -90,6 +90,26 @@ endif
 if have_block
   util_ss.add(files('buffer.c'))
   util_ss.add(files('bufferiszero.c'))
+
+  # bufferiszero-rs: Rust port of util/bufferiszero.c, built with cargo + NDK.
+  # The staticlib exports the rust_anything_* shadow names used by
+  # bufferiszero.c.  Only arm64-v8a (aarch64-linux-android) is wired up.
+  if host_machine.cpu_family() == 'aarch64'
+    cargo = find_program('cargo', dirs: ['/home/huang/.cargo/bin'])
+    ndk_lld = find_program('aarch64-linux-android24-clang', dirs: ['/home/huang/android-ndk-r28c/toolchains/llvm/prebuilt/linux-x86_64/bin'], required: true)
+    ndk_ar = find_program('llvm-ar', dirs: ['/home/huang/android-ndk-r28c/toolchains/llvm/prebuilt/linux-x86_64/bin'], required: true)
+    bufferiszero_rs = custom_target('bufferiszero_rs',
+      output: 'libbufferiszero_rs.a',
+      input: files('bufferiszero.c'),
+      command: ['sh', '-c',
+        'cd "' + (meson.current_source_dir() / '../rust/bufferiszero-rs') + '" && '
+        + 'CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="' + ndk_lld.full_path() + '" '
+        + 'CC_aarch64_linux_android="' + ndk_lld.full_path() + '" '
+        + 'AR_aarch64_linux_android="' + ndk_ar.full_path() + '" '
+        + '"' + cargo.full_path() + '" build --release --target aarch64-linux-android && '
+        + 'cp -f target/aarch64-linux-android/release/libbufferiszero_rs.a "' + meson.current_build_dir() / 'libbufferiszero_rs.a' + '"'],
+    )
+  endif
   util_ss.add(files('hbitmap.c'))
   util_ss.add(files('iova-tree.c'))
   util_ss.add(files('iov.c'))
